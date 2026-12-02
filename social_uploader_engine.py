@@ -18,6 +18,7 @@ import time
 import random
 import re
 import subprocess
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Callable, Any, Tuple
@@ -33,43 +34,50 @@ class SocialMatrixManager:
     """Manages multi-platform status matrix across YouTube, Instagram, and TikTok."""
 
     def __init__(self, target_dir: str):
+        self._lock = threading.RLock()
         self.target_dir = Path(target_dir)
         self.matrix_file = self.target_dir / "social_upload_matrix.json"
         self.data = self._load()
 
     def _load(self) -> Dict[str, Any]:
-        if self.matrix_file.exists():
-            try:
-                with open(self.matrix_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {}
+        with self._lock:
+            if self.matrix_file.exists():
+                try:
+                    with open(self.matrix_file, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception:
+                    pass
+            return {}
 
     def _save(self):
-        try:
-            with open(self.matrix_file, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                tmp_file = self.matrix_file.with_suffix(".json.tmp")
+                with open(tmp_file, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, indent=2, ensure_ascii=False)
+                os.replace(tmp_file, self.matrix_file)
+            except Exception:
+                pass
 
     def get_status(self, filename: str) -> Dict[str, Any]:
-        return self.data.get(filename, {
-            "youtube": {"status": "pending", "id": "", "url": "", "time": ""},
-            "instagram": {"status": "pending", "post_id": "", "time": ""},
-            "tiktok": {"status": "pending", "post_id": "", "time": ""}
-        })
+        with self._lock:
+            return self.data.get(filename, {
+                "youtube": {"status": "pending", "id": "", "url": "", "time": ""},
+                "instagram": {"status": "pending", "post_id": "", "time": ""},
+                "tiktok": {"status": "pending", "post_id": "", "time": ""}
+            })
 
     def update_platform_status(self, filename: str, platform: str, status: str, details: Optional[Dict[str, Any]] = None):
-        if filename not in self.data:
-            self.data[filename] = self.get_status(filename)
-        
-        plat_data = self.data[filename].setdefault(platform, {})
-        plat_data["status"] = status
-        plat_data["time"] = datetime.now().isoformat()
-        if details:
-            plat_data.update(details)
-        self._save()
+        with self._lock:
+            if filename not in self.data:
+                self.data[filename] = self.get_status(filename)
+            
+            plat_data = self.data[filename].setdefault(platform, {})
+            plat_data["status"] = status
+            plat_data["time"] = datetime.now().isoformat()
+            if details:
+                plat_data.update(details)
+            self._save()
 
 
 class SocialUploaderEngine:
@@ -78,7 +86,6 @@ class SocialUploaderEngine:
     """
 
     def __init__(self, chrome_user_data_dir: Optional[str] = None):
-        self.user_data_dir = chrome_user_data_dir or str(Path.home() / "Library/Application Support/Google/Chrome/Default")
         self.session_dir = Path(__file__).resolve().parent / "social_browser_profile"
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self._caffeinate_proc = None
@@ -94,7 +101,7 @@ class SocialUploaderEngine:
         if sys.platform == "darwin" and self._caffeinate_proc is None:
             try:
                 self._caffeinate_proc = subprocess.Popen(
-                    ["caffeinate", "-d", "-i", "-s"],
+                    ["caffeinate", "-d", "-i", "-s", "-w", str(os.getpid())],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )

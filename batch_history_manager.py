@@ -4,6 +4,7 @@ import json
 import shutil
 import datetime
 import logging
+import threading
 
 logger = logging.getLogger("batch_history_manager")
 
@@ -17,6 +18,7 @@ class BatchHistoryManager:
     """
 
     def __init__(self, workspace_dir=None):
+        self._lock = threading.RLock()
         if workspace_dir is None:
             self.workspace_dir = os.path.dirname(os.path.abspath(__file__))
         else:
@@ -34,31 +36,33 @@ class BatchHistoryManager:
         self.ensure_legacy_baseline()
 
     def _load_history(self):
-        if os.path.exists(self.history_file):
-            try:
-                with open(self.history_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.error(f"讀取批次歷史失敗: {e}")
-        return {
-            "version": "1.0",
-            "legacy_baseline": {
-                "initialized": False,
-                "count": 0,
-                "created_at": "",
-                "files": []
-            },
-            "batches": []
-        }
+        with self._lock:
+            if os.path.exists(self.history_file):
+                try:
+                    with open(self.history_file, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception as e:
+                    logger.error(f"讀取批次歷史失敗: {e}")
+            return {
+                "version": "1.0",
+                "legacy_baseline": {
+                    "initialized": False,
+                    "count": 0,
+                    "created_at": "",
+                    "files": []
+                },
+                "batches": []
+            }
 
     def _save_history(self):
-        temp_file = self.history_file + ".tmp"
-        try:
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(self.history_data, f, indent=4, ensure_ascii=False)
-            os.replace(temp_file, self.history_file)
-        except Exception as e:
-            logger.error(f"儲存批次歷史失敗: {e}")
+        with self._lock:
+            temp_file = self.history_file + ".tmp"
+            try:
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump(self.history_data, f, indent=4, ensure_ascii=False)
+                os.replace(temp_file, self.history_file)
+            except Exception as e:
+                logger.error(f"儲存批次歷史失敗: {e}")
 
     def ensure_legacy_baseline(self):
         """
@@ -95,43 +99,65 @@ class BatchHistoryManager:
         發起一個新的收錄批次交易
         回傳 (batch_id, batch_date)
         """
-        now = datetime.datetime.now()
-        batch_date = now.strftime("%Y-%m-%d")
-        timestamp_str = now.strftime("%Y%m%d_%H%M%S")
-        batch_id = f"batch_{timestamp_str}"
+        with self._lock:
+            now = datetime.datetime.now()
+            batch_date = now.strftime("%Y-%m-%d")
+            timestamp_str = now.strftime("%Y%m%d_%H%M%S")
+            batch_id = f"batch_{timestamp_str}"
 
-        batch_record = {
-            "batch_id": batch_id,
-            "batch_date": batch_date,
-            "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "source_url": source_url,
-            "filter_options": filter_options or {},
-            "status": "active",  # active / rolled_back
-            "items": [],        # list of dict {id, title, filename, thumb, asset_dir}
-            "rolled_back_at": None
-        }
+            batch_record = {
+                "batch_id": batch_id,
+                "batch_date": batch_date,
+                "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "source_url": source_url,
+                "filter_options": filter_options or {},
+                "status": "active",  # active / rolled_back
+                "items": [],        # list of dict {id, title, filename, thumb, asset_dir}
+                "rolled_back_at": None
+            }
 
-        self.history_data["batches"].insert(0, batch_record)
-        self._save_history()
-        return batch_id, batch_date
+            self.history_data["batches"].insert(0, batch_record)
+            self._save_history()
+            return batch_id, batch_date
 
     def record_imported_item(self, batch_id, sketch_id, title, filename, thumb_filename=None, asset_dir=None):
         """實時向批次登記成功收編的模組檔案資訊"""
-        for batch in self.history_data["batches"]:
-            if batch["batch_id"] == batch_id:
-                item_entry = {
-                    "sketch_id": str(sketch_id),
-                    "title": title,
-                    "filename": filename,
-                    "thumbnail": thumb_filename,
-                    "asset_dir": asset_dir
-                }
-                # 避免重複
-                if not any(it["filename"] == filename for it in batch["items"]):
-                    batch["items"].append(item_entry)
+        with self._lock:
+            for batch in self.history_data["batches"]:
+                if batch["batch_id"] == batch_id:
+                    item_entry = {
+                        "sketch_id": str(sketch_id),
+                        "title": title,
+                        "filename": filename,
+                        "thumbnail": thumb_filename,
+                        "asset_dir": asset_dir
+                    }
+                    # 避免重複
+                    if not any(it["filename"] == filename for it in batch["items"]):
+                        batch["items"].append(item_entry)
+                    self._save_history()
+                    return True
+            return False
+
+    def remove_imported_item(self, filename, batch_id=None):
+        """從歷史批次與基準清單中移除已剔除的模組檔案紀錄"""
+        with self._lock:
+            removed = False
+            for batch in self.history_data.get("batches", []):
+                if batch_id and batch_id not in ("all", "legacy_baseline") and batch.get("batch_id") != batch_id:
+                    continue
+                orig_len = len(batch.get("items", []))
+                batch["items"] = [it for it in batch.get("items", []) if it.get("filename") != filename]
+                if len(batch["items"]) < orig_len:
+                    removed = True
+            baseline = self.history_data.get("legacy_baseline", {})
+            if filename in baseline.get("files", []):
+                baseline["files"] = [f for f in baseline["files"] if f != filename]
+                baseline["count"] = len(baseline["files"])
+                removed = True
+            if removed:
                 self._save_history()
-                return True
-        return False
+            return removed
 
     def get_batch(self, batch_id):
         """獲取指定批次的詳細資訊"""

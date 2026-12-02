@@ -25,9 +25,10 @@
     "batch_date": "2026-09-25",
     "date_added": "2026-09-25 10:59:55",
     "used_in_videos": [
-        "Coastal Delay.mp4"
+        "Coastal Delay.mp4",
+        "Astral Causeway.mp4"
     ],
-    "used_count": 1,
+    "used_count": 2,
     "expressive_profile": {
         "module_id": "LorenzSystemExplorer.json",
         "primary_psychological_state": "alienation_void",

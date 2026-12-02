@@ -110,70 +110,7 @@ class ScenarioMaestro:
         }
     ]
 
-    DIRECTOR_SONG_SECTIONS = {
-        "intro": {
-            "name": "前奏 (Intro) - 空靈懸浮",
-            "phase_mode": 0,
-            "vorticity": 0.8,
-            "inflow_gravity": 0.2,
-            "viscosity": 0.1,
-            "emissive_gain": 0.6,
-            "macro_tension": 0.2,
-            "desc": "稀疏星塵微光漂浮，低黏度與冷色調，空間留白"
-        },
-        "buildup": {
-            "name": "遞進蓄力 (Build-up) - 奇點匯聚",
-            "phase_mode": 0,
-            "vorticity": 3.0,
-            "inflow_gravity": 2.5,
-            "viscosity": 0.3,
-            "emissive_gain": 1.5,
-            "macro_tension": 0.7,
-            "desc": "引力奇點強烈吸引，粒子旋渦加速收緊，張力暴增"
-        },
-        "drop": {
-            "name": "副歌爆發 (Drop/Chorus) - 水銀相變炸裂",
-            "phase_mode": 1,
-            "vorticity": 4.5,
-            "inflow_gravity": -3.5,
-            "viscosity": 0.85,
-            "emissive_gain": 2.8,
-            "macro_tension": 1.0,
-            "desc": "相變為水銀金屬流體瞬間向外炸裂，高光溢出全面釋放"
-        },
-        "bridge": {
-            "name": "橋段轉折 (Bridge) - 慢速非牛頓流變",
-            "phase_mode": 6,
-            "vorticity": 1.2,
-            "inflow_gravity": 0.0,
-            "viscosity": 0.95,
-            "emissive_gain": 0.9,
-            "macro_tension": 0.4,
-            "desc": "時間膨脹子彈時間，高黏度凝膠對流，暗部層次呼吸"
-        },
-        "outro": {
-            "name": "尾奏 (Outro) - 熵增消解",
-            "phase_mode": 7,
-            "vorticity": 0.5,
-            "inflow_gravity": -0.8,
-            "viscosity": 0.05,
-            "emissive_gain": 0.4,
-            "macro_tension": 0.1,
-            "desc": "量子微光散逸蒸發，平滑漸隱，防止黑屏突兀"
-        }
-    }
-
-    @classmethod
-    def get_director_particle_profile(cls, section: str, tension: float = 0.5) -> dict:
-        """根據曲式段落與張力輸出調度參數包"""
-        sec_cfg = cls.DIRECTOR_SONG_SECTIONS.get(section, cls.DIRECTOR_SONG_SECTIONS["intro"]).copy()
-        sec_cfg["vorticity"] *= (0.5 + tension * 0.8)
-        sec_cfg["emissive_gain"] *= (0.7 + tension * 0.6)
-        sec_cfg["macro_tension"] = tension
-        return sec_cfg
-
     def __init__(self, workspace_dir: str = None):
-        self.config = load_ai_config()
         self.workspace_dir = workspace_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         
         # 初始化四大神經升級外掛
@@ -309,31 +246,22 @@ class ScenarioMaestro:
         分析提示詞語意特徵，推薦最佳渲染引擎 (math_synth / pixel_art / surreal_collage)
         """
         p_lower = prompt.lower()
-        
-        # 1. 像素點陣關鍵字
         pixel_keywords = ["pixel", "8bit", "16bit", "retro", "gameboy", "dither", "bayer", "crt", "halftone", "像素", "點陣", "紅白機", "復古遊戲", "網點", "掃描線"]
         if any(k in p_lower for k in pixel_keywords):
             return "pixel_art"
-            
-        # 2. 超現實拼貼關鍵字
         surreal_keywords = ["surreal", "collage", "dali", "magritte", "dream", "floating", "totem", "deconstruct", "拼貼", "超現實", "達利", "馬格利特", "夢境", "解構", "肢體", "圖騰", "眼球"]
         if any(k in p_lower for k in surreal_keywords):
             return "surreal_collage"
-            
-        # 3. 預設為神經數學拓撲
         return "math_synth"
 
     def recommend_engine_and_spec(self, prompt: str, emotion_va: tuple = None, steer_sliders: dict = None) -> dict:
-        """
-        AI 總導演全域調度方案：輸出引擎選擇、專屬參數建議、推薦著色器與音訊配置
-        """
+        """AI 總導演全域調度方案：輸出引擎選擇、專屬參數建議、推薦著色器與音訊配置"""
         engine_id = self.route_engine(prompt)
         base_spec = self.generate_rigid_spec(
             user_prompt=prompt,
             acoustic_meta={"bpm": 128},
             semantic_steer=steer_sliders or {}
         )
-        
         engine_spec = {
             "engine_id": engine_id,
             "prompt": prompt,
@@ -341,7 +269,6 @@ class ScenarioMaestro:
             "recommended_params": {},
             "shaders": base_spec.get("shaders", [1, 7, 12])
         }
-        
         if engine_id == "pixel_art":
             engine_spec["recommended_params"] = {
                 "pixelSize": 10 if "8bit" in prompt.lower() else 14,
@@ -349,7 +276,7 @@ class ScenarioMaestro:
                 "styleMode": 1 if "bayer" in prompt.lower() else (4 if "halftone" in prompt.lower() else 2),
                 "paletteMode": 0 if "cyber" in prompt.lower() else (1 if "gameboy" in prompt.lower() else 8)
             }
-            engine_spec["shaders"] = [3, 7, 9]  # CRT, Scanline, Glitch
+            engine_spec["shaders"] = [3, 7, 9]
         elif engine_id == "surreal_collage":
             engine_spec["recommended_params"] = {
                 "scaleInversion": 2.5,
@@ -358,10 +285,9 @@ class ScenarioMaestro:
                 "floatFrequency": 0.05,
                 "duotoneStrength": 0.8
             }
-            engine_spec["shaders"] = [2, 5, 14]  # Sepia, Chromatic, Vignette
+            engine_spec["shaders"] = [2, 5, 14]
         else:
             engine_spec["recommended_params"] = base_spec.get("params", {})
-            
         return engine_spec
 
     def decompile_image_reference(self, image_path: str) -> dict:

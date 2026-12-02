@@ -123,17 +123,21 @@ class HardTechnoModuleCompatibilityGate:
                 self.red_modules.add(mod_key)
                 self.red_modules.add(clean_id)
 
+        unique_green = len({k[:-5] if k.endswith('.json') else k for k in self.green_modules})
+        unique_yellow = len({k[:-5] if k.endswith('.json') else k for k in self.yellow_modules})
+        unique_red = len({k[:-5] if k.endswith('.json') else k for k in self.red_modules})
+
         logger.info(
             f"⚡ [Hard Techno 門禁審計完成] 總計: {len(modules)} | "
-            f"🟢 GREEN(硬核認證): {len(self.green_modules)} | "
-            f"🟡 YELLOW(中性調和): {len(self.yellow_modules)} | "
-            f"🔴 RED(嚴格封殺): {len(self.red_modules)}"
+            f"🟢 GREEN(硬核認證): {unique_green} | "
+            f"🟡 YELLOW(中性調和): {unique_yellow} | "
+            f"🔴 RED(嚴格封殺): {unique_red}"
         )
         return {
             "total": len(modules),
-            "green": len(self.green_modules),
-            "yellow": len(self.yellow_modules),
-            "red": len(self.red_modules)
+            "green": unique_green,
+            "yellow": unique_yellow,
+            "red": unique_red
         }
 
     def _classify_module_internal(self, mod_key: str, meta: Dict[str, Any]) -> str:

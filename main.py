@@ -1,14 +1,16 @@
 import os
 import sys
 import gc
+import math
 import time
+from typing import Optional
 
 # Disable web security & Chromium sandbox for QtWebEngine on macOS to prevent Mach port rendezvous crashes
 os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
 if "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--no-sandbox --disable-web-security --enable-gpu --ignore-gpu-blocklist --enable-webgl --enable-accelerated-2d-canvas --disable-gpu-vsync --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-timer-throttling"
 import json
-import shutil
+import hashlib
 import logging
 import subprocess
 import re
@@ -20,12 +22,12 @@ from PyQt6.QtWidgets import (
     QPushButton, QLineEdit, QCheckBox, QLabel, QSplitter, QTextEdit,
     QSlider, QComboBox, QListWidget, QListWidgetItem, QFileDialog,
     QProgressBar, QTabWidget, QMessageBox, QListView, QDialog,
-    QGraphicsDropShadowEffect, QScrollArea, QFrame, QSizePolicy
+    QScrollArea, QFrame
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PyQt6.QtWebChannel import QWebChannel
-from PyQt6.QtCore import Qt, QSize, QRect, QTimer, QEventLoop, QUrl, QThread, pyqtSignal, QObject, pyqtSlot
+from PyQt6.QtCore import Qt, QRect, QTimer, QEventLoop, QUrl, QThread, pyqtSignal, QObject, pyqtSlot
 from PyQt6.QtGui import (
     QColor, QFont, QTextCursor, QPixmap, QImage, QPainter, QPen,
     QFontMetrics, QPalette, QBrush, QLinearGradient, QDesktopServices
@@ -40,6 +42,8 @@ from surreal_collage_tab import SurrealCollageTab
 from youtube_uploader_tab import YouTubeUploaderTab
 from youtube_video_optimizer_tab import YouTubeVideoOptimizerTab
 from ambient_drone_studio_tab import AmbientDroneStudioTab
+from pure_fx_studio_tab import PureFXStudioTab
+from world_model_studio_tab import WorldModelStudioTab
 from custom_visuals_library_tab import CustomVisualsLibraryTab
 from batch_history_manager import BatchHistoryManager
 from timeline_widget import MultiTrackTimelineWidget
@@ -47,6 +51,9 @@ from timeline_widget import MultiTrackTimelineWidget
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("StandaloneInjector")
+
+# Global Constants & Guards
+ANOMALY_QUARANTINE_THRESHOLD = 35
 
 class AIStatusWorker(QThread):
     status_updated = pyqtSignal(dict)
@@ -257,7 +264,7 @@ class AIDirectorCallSheetWidget(QFrame):
         cnt = self.shots_list.count()
         self.btn_toggle_shots.setText(f"📑 {'收起' if is_vis else '展開'}詳細分鏡文字清單 (共 {cnt} 幕) {'▴' if is_vis else '▾'}")
 
-    def update_call_sheet(self, script_data: dict, storyboard: list):
+    def update_call_sheet(self, script_data: dict, storyboard: list, audio_features: Optional[dict] = None):
         """更新 AI 導演的排片內容到介面上"""
         genre_cluster = script_data.get("genre_cluster", "")
         theme = script_data.get("theme_title", "未命名主題")
@@ -312,7 +319,20 @@ class AIDirectorCallSheetWidget(QFrame):
         self.btn_toggle_shots.setText(f"📑 {'收起' if is_vis else '展開'}詳細分鏡文字清單 (共 {cnt} 幕) {'▴' if is_vis else '▾'}")
         
         if timeline_storyboard:
-            self.timeline.set_audio_data(max(1.0, max_t))
+            af = audio_features if isinstance(audio_features, dict) else (
+                script_data.get("audio_features") if isinstance(script_data.get("audio_features"), dict) else {}
+            )
+            waveform = script_data.get("waveform") if script_data.get("waveform") is not None else af.get("waveform")
+            if waveform is None and isinstance(af.get("filter_dynamics"), dict):
+                waveform = af["filter_dynamics"].get("total_energy") or af["filter_dynamics"].get("bass_energy")
+            beat_times = (
+                script_data.get("beat_times")
+                or script_data.get("beat_timestamps")
+                or af.get("beat_times")
+                or af.get("beat_timestamps")
+            )
+            dur = float(script_data.get("duration") or af.get("duration") or max_t)
+            self.timeline.set_audio_data(max(1.0, dur, max_t), waveform=waveform, beat_times=beat_times)
             self.timeline.set_storyboard(timeline_storyboard)
 
 
@@ -5426,8 +5446,6 @@ if (typeof p5 !== 'undefined') {
 })();
 """
 
-MOCK_AUDIO_JS = MOCK_NATIVE_AUDIO_JS + "\n" + MOCK_P5_JS
-
 class AppleScriptDialogThread(QThread):
     finished_dialog = pyqtSignal(str)
     
@@ -5620,21 +5638,6 @@ class WebBridge(QObject):
         logger.info(f"💡 [JS LOG]: {msg}")
         if hasattr(self.app, 'log_to_console'):
             self.app.log_to_console(f"💡 [JS LOG]: {msg}")
-
-class SpringFilter:
-    def __init__(self, initial_val=0.0, stiffness=120.0, damping=15.0):
-        self.x = initial_val
-        self.v = 0.0
-        self.target = initial_val
-        self.k = stiffness
-        self.d = damping
-
-    def update(self, target_val, dt):
-        self.target = target_val
-        a = -self.k * (self.x - self.target) - self.d * self.v
-        self.v += a * dt
-        self.x += self.v * dt
-        return self.x
 
 OVERRIDE_16_9_JS = """
 // Force WebGL to preserve drawing buffer for offscreen grab & set 2D willReadFrequently: true
@@ -6932,20 +6935,19 @@ class AspectRatioWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(widget)
 
-        # 60FPS 防抖計時器 (Debounce Timer: 100ms)
+        # 60FPS 防抖計時器 (Debounce Timer: 60ms)
+        self._pending_size = None
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
-        self._debounce_timer.setInterval(100)
-        self._debounce_timer.timeout.connect(self._on_debounce_update)
+        self._debounce_timer.setInterval(60)
+        self._debounce_timer.timeout.connect(self._apply_aspect_margins)
 
-    def _on_debounce_update(self):
-        if hasattr(self.widget, 'update'):
-            self.widget.update()
-
-    def resizeEvent(self, event):
-        w = event.size().width()
-        h = event.size().height()
-        
+    def _apply_aspect_margins(self):
+        size = self._pending_size or self.size()
+        w = size.width()
+        h = size.height()
+        if w <= 0 or h <= 0:
+            return
         target_h = int(w / self.ratio)
         if target_h <= h:
             margin = (h - target_h) // 2
@@ -6954,6 +6956,11 @@ class AspectRatioWidget(QWidget):
             target_w = int(h * self.ratio)
             margin = (w - target_w) // 2
             self.layout().setContentsMargins(margin, 0, margin, 0)
+        if hasattr(self.widget, 'update'):
+            self.widget.update()
+
+    def resizeEvent(self, event):
+        self._pending_size = event.size()
         self._debounce_timer.start()
         super().resizeEvent(event)
 
@@ -7154,6 +7161,16 @@ class StandaloneInjectorApp(QMainWindow):
         self.left_tabs.addTab(self.ambient_studio, "🫁 Ambient 沉浸心流工作台")
         self.ambient_studio.moduleSelected.connect(self._on_ambient_module_selected)
         self.ambient_studio.macroParametersChanged.connect(self._on_ambient_macro_changed)
+        self.pure_fx_studio = PureFXStudioTab(self)
+        self.left_tabs.addTab(self.pure_fx_studio, "🌊 純特效自激生成工作台")
+        self.pure_fx_studio.presetSelected.connect(self._on_pure_fx_preset_synced)
+        self.pure_fx_studio.parametersChanged.connect(self._on_pure_fx_params_synced)
+        self.pure_fx_studio.audioLoaded.connect(self._on_pure_fx_audio_loaded)
+        self.pure_fx_studio.albumFolderLoaded.connect(self._on_pure_fx_album_folder_loaded)
+        self.pure_fx_studio.startPureFXRenderRequested.connect(self._on_pure_fx_start_render)
+
+        self.world_model_studio = WorldModelStudioTab(self)
+        self.left_tabs.addTab(self.world_model_studio, "🌐 世界模型 4K MV 生成工廠")
 
         # ----------------------------------------------------
         # Right Panel (Sandbox & Console)
@@ -7339,9 +7356,32 @@ class StandaloneInjectorApp(QMainWindow):
 
     def refresh_ai_status(self):
         """ 透過背景 QThread 發起非同步 Ollama 狀態探針 """
+        try:
+            if hasattr(self, 'ai_worker') and self.ai_worker is not None and self.ai_worker.isRunning():
+                return
+        except RuntimeError:
+            pass
         self.ai_worker = AIStatusWorker()
         self.ai_worker.status_updated.connect(self.on_ai_status_updated)
+        self.ai_worker.finished.connect(self.ai_worker.deleteLater)
         self.ai_worker.start()
+
+    def closeEvent(self, event):
+        self.render_aborted = True
+        for timer_attr in ("ai_status_timer", "thumbnail_timer", "beat_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        try:
+            if hasattr(self, "ai_worker") and self.ai_worker is not None and self.ai_worker.isRunning():
+                self.ai_worker.wait(500)
+        except Exception:
+            pass
+        event.accept()
+        super().closeEvent(event)
 
     def on_ai_status_updated(self, status_info: dict):
         """ 依據 3 色狀態即時更新 UI 指示燈風格與提示字串 """
@@ -7950,10 +7990,19 @@ class StandaloneInjectorApp(QMainWindow):
         config_box.addWidget(self.cpu_mode_select)
 
         self.native_4k_cb = QCheckBox("原生 4K (關閉降採樣)", export_panel)
-        self.native_4k_cb.setChecked(False)
+        self.native_4k_cb.setChecked(True)
         self.native_4k_cb.setStyleSheet("color: #f4f4f5; font-size: 11px; font-weight: bold;")
         self.native_4k_cb.setToolTip("啟用後將關閉內部的 1080p 渲染與後製降採樣限制，使用原生 4K (3840x2160) 進行渲染與 VJ 特效處理，畫面將極度銳利與清晰，但對 GPU 和記憶體效能要求極高。")
         config_box.addWidget(self.native_4k_cb)
+
+        self.pure_fx_zero_module_cb = QCheckBox("🌊 純特效零模組自激 (Zero Visual Modules)", export_panel)
+        self.pure_fx_zero_module_cb.setChecked(False)
+        self.pure_fx_zero_module_cb.setStyleSheet("color: #4fd1c5; font-size: 11px; font-weight: bold;")
+        self.pure_fx_zero_module_cb.setToolTip(
+            "啟用後將 100% 停用所有外部視覺模組 (p5.js / WebGL)，改由「純特效 5000+ 曲目無限基因組 × 三大導演系統」\n"
+            "直接從虛無光場自激生成整首單曲或整個批次資料夾的所有 4K MV！"
+        )
+        config_box.addWidget(self.pure_fx_zero_module_cb)
         config_box.addStretch()
 
         export_panel_layout.addLayout(config_box)
@@ -8244,6 +8293,80 @@ class StandaloneInjectorApp(QMainWindow):
         self.fx_cb_magnetic_field_lines = QCheckBox("磁力線粉末 (MagLines)", self.fx_matrix_dialog)
         self.fx_cb_magnetic_field_lines.setChecked(True)
 
+        # 🌟 Row 9: 12 大對抗式會議決議物理光學與數碼拓撲解構特效 (SOTA 2026 Row 9 Matrix)
+        self.fx_cb_anisotropic_kuwahara_flow = QCheckBox("張量油畫流 (AnisoKuwahara)", self.fx_matrix_dialog)
+        self.fx_cb_anisotropic_kuwahara_flow.setChecked(True)
+
+        self.fx_cb_photochemical_halation_weave = QCheckBox("膠片紅暈微晃 (HalationWeave)", self.fx_matrix_dialog)
+        self.fx_cb_photochemical_halation_weave.setChecked(True)
+
+        self.fx_cb_thin_film_iridescence = QCheckBox("薄膜干涉虹彩 (ThinFilm)", self.fx_matrix_dialog)
+        self.fx_cb_thin_film_iridescence.setChecked(True)
+
+        self.fx_cb_anamorphic_streak_flare = QCheckBox("變形寬銀幕眩光 (Anamorphic)", self.fx_matrix_dialog)
+        self.fx_cb_anamorphic_streak_flare.setChecked(True)
+
+        self.fx_cb_birefringence_stress_glass = QCheckBox("雙折射應力偏振 (Birefringence)", self.fx_matrix_dialog)
+        self.fx_cb_birefringence_stress_glass.setChecked(True)
+
+        self.fx_cb_schlieren_thermal_refraction = QCheckBox("紋影熱流折射 (Schlieren)", self.fx_matrix_dialog)
+        self.fx_cb_schlieren_thermal_refraction.setChecked(True)
+
+        self.fx_cb_quadtree_adaptive_subdivision = QCheckBox("四叉樹自適應分割 (Quadtree)", self.fx_matrix_dialog)
+        self.fx_cb_quadtree_adaptive_subdivision.setChecked(True)
+
+        self.fx_cb_jfa_geodesic_contour = QCheckBox("跳躍洪水測地環 (GeodesicJFA)", self.fx_matrix_dialog)
+        self.fx_cb_jfa_geodesic_contour.setChecked(True)
+
+        self.fx_cb_bayer_brutalist_dither = QCheckBox("野獸派抖動矩陣 (BayerDither)", self.fx_matrix_dialog)
+        self.fx_cb_bayer_brutalist_dither.setChecked(True)
+
+        self.fx_cb_ntsc_yiq_chroma_crawl = QCheckBox("YIQ載波色度爬行 (YIQChroma)", self.fx_matrix_dialog)
+        self.fx_cb_ntsc_yiq_chroma_crawl.setChecked(True)
+
+        self.fx_cb_optical_flow_codec_mosh = QCheckBox("光流向量塗抹 (OpticalMosh)", self.fx_matrix_dialog)
+        self.fx_cb_optical_flow_codec_mosh.setChecked(True)
+
+        self.fx_cb_cyclic_cellular_automata = QCheckBox("循環元胞自動機 (CellularAuto)", self.fx_matrix_dialog)
+        self.fx_cb_cyclic_cellular_automata.setChecked(True)
+
+        # 🌟 Row 10: 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效 (SOTA 2026 Row 10 Particle/Fluid Matrix)
+        self.fx_cb_physarum_slime_network = QCheckBox("黏菌趨化網路 (PhysarumSlime)", self.fx_matrix_dialog)
+        self.fx_cb_physarum_slime_network.setChecked(True)
+
+        self.fx_cb_kelvin_helmholtz_billows = QCheckBox("開爾文剪切捲浪 (KHBillows)", self.fx_matrix_dialog)
+        self.fx_cb_kelvin_helmholtz_billows.setChecked(True)
+
+        self.fx_cb_rayleigh_taylor_plumes = QCheckBox("瑞利浮力羽流 (RTPlumes)", self.fx_matrix_dialog)
+        self.fx_cb_rayleigh_taylor_plumes.setChecked(True)
+
+        self.fx_cb_karman_vortex_street = QCheckBox("卡門交錯渦街 (KarmanVortex)", self.fx_matrix_dialog)
+        self.fx_cb_karman_vortex_street.setChecked(True)
+
+        self.fx_cb_particle_lenia_life = QCheckBox("萊尼亞人工生命 (ParticleLenia)", self.fx_matrix_dialog)
+        self.fx_cb_particle_lenia_life.setChecked(True)
+
+        self.fx_cb_boids_flocking_murmuration = QCheckBox("椋鳥群聚風暴 (BoidsSwarm)", self.fx_matrix_dialog)
+        self.fx_cb_boids_flocking_murmuration.setChecked(True)
+
+        self.fx_cb_aizawa_attractor_stream = QCheckBox("奇異吸引子流帶 (AizawaStream)", self.fx_matrix_dialog)
+        self.fx_cb_aizawa_attractor_stream.setChecked(True)
+
+        self.fx_cb_leapfrog_vortex_rings = QCheckBox("雙渦環追越重聯 (LeapfrogRings)", self.fx_matrix_dialog)
+        self.fx_cb_leapfrog_vortex_rings.setChecked(True)
+
+        self.fx_cb_acoustic_cavitation_bubbles = QCheckBox("聲致空化氣泡 (Cavitation)", self.fx_matrix_dialog)
+        self.fx_cb_acoustic_cavitation_bubbles.setChecked(True)
+
+        self.fx_cb_ballistic_laser_shrapnel = QCheckBox("彈道雷射破片 (LaserShrapnel)", self.fx_matrix_dialog)
+        self.fx_cb_ballistic_laser_shrapnel.setChecked(True)
+
+        self.fx_cb_marangoni_tears_flow = QCheckBox("馬蘭戈尼酒淚流 (MarangoniTears)", self.fx_matrix_dialog)
+        self.fx_cb_marangoni_tears_flow.setChecked(True)
+
+        self.fx_cb_chladni_sand_aggregation = QCheckBox("克拉尼沙粒聚落 (ChladniSand)", self.fx_matrix_dialog)
+        self.fx_cb_chladni_sand_aggregation.setChecked(True)
+
         flagship_cbs = [
             self.fx_cb_hologram_glitch, self.fx_cb_voronoi_shatter, self.fx_cb_thermal_infrared,
             self.fx_cb_ascii_cyber_matrix, self.fx_cb_chromatic_radial_zoom, self.fx_cb_synthwave_grid_scan,
@@ -8254,7 +8377,15 @@ class StandaloneInjectorApp(QMainWindow):
             self.fx_cb_hyper_dimensional_fold, self.fx_cb_reaction_diffusion_growth, self.fx_cb_delaunay_voronoi_mesh,
             self.fx_cb_slit_scan_time_warp, self.fx_cb_gravitational_lensing, self.fx_cb_acid_curl_fluid,
             self.fx_cb_strobe_chroma_invert, self.fx_cb_cyber_wireframe_lidar, self.fx_cb_sine_terrain_displacement,
-            self.fx_cb_quantum_tunneling, self.fx_cb_prismatic_refraction_prism, self.fx_cb_magnetic_field_lines
+            self.fx_cb_quantum_tunneling, self.fx_cb_prismatic_refraction_prism, self.fx_cb_magnetic_field_lines,
+            self.fx_cb_anisotropic_kuwahara_flow, self.fx_cb_photochemical_halation_weave, self.fx_cb_thin_film_iridescence,
+            self.fx_cb_anamorphic_streak_flare, self.fx_cb_birefringence_stress_glass, self.fx_cb_schlieren_thermal_refraction,
+            self.fx_cb_quadtree_adaptive_subdivision, self.fx_cb_jfa_geodesic_contour, self.fx_cb_bayer_brutalist_dither,
+            self.fx_cb_ntsc_yiq_chroma_crawl, self.fx_cb_optical_flow_codec_mosh, self.fx_cb_cyclic_cellular_automata,
+            self.fx_cb_physarum_slime_network, self.fx_cb_kelvin_helmholtz_billows, self.fx_cb_rayleigh_taylor_plumes,
+            self.fx_cb_karman_vortex_street, self.fx_cb_particle_lenia_life, self.fx_cb_boids_flocking_murmuration,
+            self.fx_cb_aizawa_attractor_stream, self.fx_cb_leapfrog_vortex_rings, self.fx_cb_acoustic_cavitation_bubbles,
+            self.fx_cb_ballistic_laser_shrapnel, self.fx_cb_marangoni_tears_flow, self.fx_cb_chladni_sand_aggregation
         ]
 
         # 註冊所有 checkbox 到管理面板
@@ -10955,37 +11086,12 @@ class StandaloneInjectorApp(QMainWindow):
         except Exception as e:
             logger.warning(f"JS pre-cache thread startup error: {e}")
 
-    def check_and_cache_js_libraries(self):
-        # We now use JSPreloadThread for preloading, this helper returns synchronous fallback if needed.
-        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js_cache")
-        os.makedirs(cache_dir, exist_ok=True)
-        libraries = {
-            "https://cdn.jsdelivr.net/npm/p5@2.3.0/lib/p5.min.js": "p5.min.js",
-            "https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/addons/p5.sound.min.js": "p5.sound.min.js",
-            "https://cdn.jsdelivr.net/gh/IDMNYU/p5.js-func/lib/p5.func.min.js": "p5.func.min.js",
-            "https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js": "gsap.min.js",
-            "https://cdn.jsdelivr.net/gh/msawired/OPC@latest/opc.min.js": "opc.min.js",
-            "https://cdn.jsdelivr.net/npm/p5.flex@0.2.0/src/p5.flex.min.js": "p5.flex.min.js",
-            "https://cdn.jsdelivr.net/npm/rampensau/dist/index.js": "rampensau.min.js",
-            "https://cdn.jsdelivr.net/npm/chroma-js/chroma.min.js": "chroma.min.js",
-            "https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js": "Tone.min.js",
-            "https://cdn.jsdelivr.net/npm/polybooljs@1.2.2/dist/polybool.min.js": "polybool.min.js"
-        }
-        import urllib.request
-        local_paths = {}
-        for url, filename in libraries.items():
-            local_path = os.path.join(cache_dir, filename)
-            local_paths[url] = f"file://{urllib.request.pathname2url(local_path)}"
-            if not os.path.exists(local_path):
-                local_paths[url] = url
-        return local_paths
-
     def get_and_cache_library(self, lib_name):
         if lib_name.startswith(("http://", "https://")):
             url = lib_name
             filename = url.split("/")[-1]
             if not filename.endswith(".js"):
-                filename = f"custom_lib_{abs(hash(url))}.js"
+                filename = f"custom_lib_{hashlib.md5(url.encode('utf-8')).hexdigest()[:12]}.js"
         else:
             url = self.KNOWN_LIBRARIES.get(lib_name)
             if not url:
@@ -11051,7 +11157,7 @@ class StandaloneInjectorApp(QMainWindow):
             if url.startswith(("http://", "https://")):
                 filename = url.split("/")[-1]
                 if not filename.endswith(".js"):
-                    filename = f"custom_lib_{abs(hash(url))}.js"
+                    filename = f"custom_lib_{hashlib.md5(url.encode('utf-8')).hexdigest()[:12]}.js"
                 local_path = os.path.join(cache_dir, filename)
                 if not os.path.exists(local_path):
                     self.get_and_cache_library(url)
@@ -11137,33 +11243,39 @@ class StandaloneInjectorApp(QMainWindow):
                 self.thumbnail_generating = True
                 
                 def run_bg_download():
-                    import requests, io
-                    from PIL import Image as PILImage
-                    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
-                    thumb_dir = os.path.join(save_dir, "thumbnails")
-                    os.makedirs(thumb_dir, exist_ok=True)
-                    dest_thumb_path = os.path.join(thumb_dir, f"{target_name}.jpg")
-                    success = False
-                    
                     try:
-                        thumb_url = f"https://openprocessing.org/sketch/{sketch_id}/thumbnail"
-                        img_resp = requests.get(thumb_url, headers=headers, timeout=5)
-                        if img_resp.status_code == 200 and len(img_resp.content) > 500:
-                            try:
-                                with PILImage.open(io.BytesIO(img_resp.content)) as im:
-                                    im.convert("RGB").save(dest_thumb_path, "JPEG", quality=90)
-                                    success = True
-                            except Exception:
-                                with open(dest_thumb_path, "wb") as img_f:
-                                    img_f.write(img_resp.content)
-                                success = True
-                    except Exception as e:
-                        pass
+                        import requests, io
+                        from PIL import Image as PILImage
+                        headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+                        thumb_dir = os.path.join(save_dir, "thumbnails")
+                        os.makedirs(thumb_dir, exist_ok=True)
+                        dest_thumb_path = os.path.join(thumb_dir, f"{target_name}.jpg")
+                        success = False
                         
-                    if success:
-                        QTimer.singleShot(0, lambda: self.on_bg_thumbnail_download_success(target_name, dest_thumb_path))
-                    else:
-                        QTimer.singleShot(0, lambda: self.generate_thumbnail_via_webengine(target_name, target_data, save_dir))
+                        try:
+                            thumb_url = f"https://openprocessing.org/sketch/{sketch_id}/thumbnail"
+                            img_resp = requests.get(thumb_url, headers=headers, timeout=5)
+                            if img_resp.status_code == 200 and len(img_resp.content) > 500:
+                                try:
+                                    with PILImage.open(io.BytesIO(img_resp.content)) as im:
+                                        im.convert("RGB").save(dest_thumb_path, "JPEG", quality=90)
+                                        success = True
+                                except Exception:
+                                    with open(dest_thumb_path, "wb") as img_f:
+                                        img_f.write(img_resp.content)
+                                    success = True
+                        except Exception:
+                            pass
+                            
+                        if success:
+                            QTimer.singleShot(0, self, lambda: self.on_bg_thumbnail_download_success(target_name, dest_thumb_path))
+                        else:
+                            QTimer.singleShot(0, self, lambda: self.generate_thumbnail_via_webengine(target_name, target_data, save_dir))
+                    except Exception:
+                        def _recover_thumb_queue():
+                            self.thumbnail_generating = False
+                            self.generate_next_missing_thumbnail()
+                        QTimer.singleShot(0, self, _recover_thumb_queue)
                 
                 import threading
                 threading.Thread(target=run_bg_download, daemon=True).start()
@@ -11404,14 +11516,6 @@ class StandaloneInjectorApp(QMainWindow):
             if widget and getattr(widget, "module_name", None) == module_name:
                 if hasattr(widget, "update_thumbnail"):
                     widget.update_thumbnail(thumb_path)
-                break
-
-    def remove_single_preset_from_ui(self, module_name):
-        for i in range(self.visual_list.count()):
-            item = self.visual_list.item(i)
-            widget = self.visual_list.itemWidget(item)
-            if widget and getattr(widget, "module_name", None) == module_name:
-                self.visual_list.takeItem(i)
                 break
 
     def handle_js_log(self, level, message, lineNumber):
@@ -12467,11 +12571,6 @@ if (typeof p5 !== 'undefined' && p5.prototype) {
         except Exception as e:
             self.log_to_console(f"ERROR: 讀取預設檔 {name} 失敗: {e}", is_err=True)
 
-    def clear_sandbox(self):
-        self.stop_sandbox_preview()
-        self.console_log.clear()
-        self.log_to_console("即時沙盒畫面與終端日誌已清空。")
-
     def get_default_template(self):
         return """// p5.js 音畫互動自訂模組範本
 let rot = 0;
@@ -12646,7 +12745,7 @@ function draw() {
         self.current_director_script = director_script
 
         if hasattr(self, "call_sheet_widget"):
-            self.call_sheet_widget.update_call_sheet(director_script, storyboard)
+            self.call_sheet_widget.update_call_sheet(director_script, storyboard, audio_features=analysis)
 
         selected_keys = []
         selected_families = set()
@@ -12787,7 +12886,7 @@ function draw() {
         self.current_director_script = script_data
         storyboard = analysis_data.get("storyboard", [])
         if hasattr(self, "call_sheet_widget"):
-            self.call_sheet_widget.update_call_sheet(script_data, storyboard)
+            self.call_sheet_widget.update_call_sheet(script_data, storyboard, audio_features=analysis_data)
 
         # Select the chosen modules in checked_presets and refresh UI
         chosen_keys = set()
@@ -12819,7 +12918,329 @@ function draw() {
         if hasattr(self, "freq_slider") and "breathing_rate" in params:
             self.freq_slider.setValue(int(params["breathing_rate"] * 200))
 
+    def _on_pure_fx_params_synced(self, cfg: dict):
+        if isinstance(cfg, dict):
+            self._pure_fx_active_config = dict(cfg)
+
+    def _on_pure_fx_audio_loaded(self, audio_path: str):
+        if hasattr(self, "audio_input") and audio_path:
+            self.audio_input.setText(audio_path)
+            # 若為單曲載入（非多曲專輯資料夾），清空批次資料夾欄位以免混淆單曲與批次渲染
+            studio_tracks = getattr(getattr(self, "pure_fx_studio", None), "album_tracks", [])
+            if len(studio_tracks) <= 1 and hasattr(self, "audio_dir_input"):
+                self.audio_dir_input.setText("")
+            if hasattr(self, "pure_fx_zero_module_cb"):
+                self.pure_fx_zero_module_cb.setChecked(True)
+            self.log_to_console(f"🌊 [純特效自激工作台] 已同步載入單曲音訊: {os.path.basename(audio_path)} (零視覺模組模式)")
+
+    def _on_pure_fx_album_folder_loaded(self, folder_path: str, tracks: list):
+        if hasattr(self, "audio_dir_input") and folder_path:
+            self.audio_dir_input.setText(folder_path)
+        if not hasattr(self, "_pure_fx_active_config") or not isinstance(self._pure_fx_active_config, dict):
+            self._pure_fx_active_config = {}
+        self._pure_fx_active_config["pure_fx_mode"] = True
+        self._pure_fx_active_config["album_folder"] = folder_path
+        self._pure_fx_active_config["album_tracks"] = list(tracks or [])
+        if hasattr(self, "pure_fx_zero_module_cb"):
+            self.pure_fx_zero_module_cb.setChecked(True)
+        self.log_to_console(
+            f"📂 [純特效自激工作台] 已同步載入專輯資料夾: {folder_path} (共 {len(tracks)} 首曲目 · 100% 零視覺模組批次自激模式)"
+        )
+
+    def _on_pure_fx_preset_synced(self, preset_id: str, cfg: dict):
+        self._pure_fx_active_config = dict(cfg) if isinstance(cfg, dict) else {}
+        self._pure_fx_active_config["pure_fx_mode"] = True
+        if hasattr(self, "pure_fx_zero_module_cb"):
+            self.pure_fx_zero_module_cb.setChecked(True)
+        fx_stack = self._pure_fx_active_config.get("fx_stack", [])
+        # 自動勾選主渲染器中對應的後製特效與粒子流體引擎 (支援 fx_cb_ 與 cb_fx_ 兩種命名)
+        for fx_key in fx_stack:
+            for cb_attr in (f"fx_cb_{fx_key}", f"cb_fx_{fx_key}"):
+                if hasattr(self, cb_attr):
+                    getattr(self, cb_attr).setChecked(True)
+        for part_cb in ("fx_cb_audio_particle_fluid", "cb_fx_audio_particle_fluid"):
+            if hasattr(self, part_cb):
+                getattr(self, part_cb).setChecked(True)
+        # 🎬 同步三大導演合流劇本至 AI 導演通告單面板 (AIDirectorCallSheetWidget)
+        d_script = self._pure_fx_active_config.get("director_script")
+        if isinstance(d_script, dict):
+            self.current_director_script = d_script
+            if hasattr(self, "call_sheet_widget") and self.call_sheet_widget is not None:
+                try:
+                    self.call_sheet_widget.update_call_sheet(d_script, d_script.get("shot_list", []))
+                except Exception as e:
+                    logger.debug(f"Call sheet sync skipped: {e}")
+        self.log_to_console(
+            f"🌊 [純特效自激 × 三大導演合流] 已同步配方「{preset_id}」至主渲染器與導演通告單 (算子鏈: {', '.join(fx_stack)} | 零視覺模組已啟用)"
+        )
+
+    def _on_pure_fx_start_render(self, cfg: dict):
+        if isinstance(cfg, dict):
+            self._on_pure_fx_preset_synced(cfg.get("preset_id", "infinite_genome"), cfg)
+        if hasattr(self, "pure_fx_zero_module_cb"):
+            self.pure_fx_zero_module_cb.setChecked(True)
+
+        album_tracks = [
+            p for p in (cfg.get("album_tracks") or [])
+            if isinstance(p, str) and os.path.exists(p)
+        ]
+        album_folder = cfg.get("album_folder") or (
+            self.audio_dir_input.text().strip() if hasattr(self, "audio_dir_input") else ""
+        )
+        audio_path = cfg.get("audio_path") or (
+            self.audio_input.text().strip() if hasattr(self, "audio_input") else ""
+        )
+
+        if album_folder and os.path.isdir(album_folder) and hasattr(self, "audio_dir_input"):
+            self.audio_dir_input.setText(album_folder)
+        if audio_path and hasattr(self, "audio_input"):
+            self.audio_input.setText(audio_path)
+
+        # 切換至 4K 影片離線渲染器分頁以顯示即時進度條、剩餘時間與終端日誌
+        for i in range(self.left_tabs.count()):
+            if "4K 影片離線渲染器" in self.left_tabs.tabText(i):
+                self.left_tabs.setCurrentIndex(i)
+                break
+
+        # 優先檢查是否選取了整個專輯資料夾或多首曲目 -> 執行全資料夾純特效零模組批次渲染
+        if len(album_tracks) > 1:
+            self.start_pure_fx_batch_rendering(audio_files=album_tracks, pure_fx_cfg=cfg)
+        elif album_folder and os.path.isdir(album_folder) and len(album_tracks) != 1:
+            self.start_pure_fx_batch_rendering(audio_dir=album_folder, pure_fx_cfg=cfg)
+        elif audio_path and os.path.exists(audio_path):
+            self.start_pure_fx_single_rendering(audio_path=audio_path, pure_fx_cfg=cfg)
+        else:
+            QMessageBox.information(
+                self,
+                "純特效自激配方已就緒",
+                "🌊 純特效零模組自激生成配方已同步至 4K 渲染器！\n"
+                "請先選擇「單曲檔案」或「專輯資料夾」後再次點擊開始渲染。"
+            )
+
+    def start_pure_fx_single_rendering(self, audio_path: str = "", pure_fx_cfg: Optional[dict] = None, output_file: Optional[str] = None):
+        """
+        🌊 100% 零視覺模組 (Zero p5.js / WebGL Modules) 單曲 4K 純特效自激渲染入口
+        """
+        audio_path = (audio_path or (self.audio_input.text().strip() if hasattr(self, "audio_input") else "")).strip()
+        if not audio_path or not os.path.exists(audio_path):
+            QMessageBox.warning(self, "錯誤", "請先選擇有效的音樂檔案！")
+            return False
+
+        cfg = dict(pure_fx_cfg or getattr(self, "_pure_fx_active_config", {}) or {})
+        if hasattr(self, "pure_fx_studio") and not cfg:
+            cfg = self.pure_fx_studio.get_export_config()
+
+        res_str = self.res_select.currentText()
+        if "4K" in res_str:
+            w, h = 3840, 2160
+        elif "1080p" in res_str:
+            w, h = 1920, 1080
+        else:
+            w, h = 1280, 720
+        fps = int(self.fps_select.currentText())
+
+        if not output_file:
+            audio_dir = os.path.dirname(audio_path)
+            base = os.path.basename(audio_path)
+            name, _ = os.path.splitext(base)
+            default_out = os.path.join(audio_dir, f"{name}.mp4") if name else "PureFX_MV_Output.mp4"
+            output_file, _ = safe_get_save_file_name(self, "儲存 4K 純特效自激 MV 影片 (零視覺模組)", default_out, "MP4 Video (*.mp4)")
+            if not output_file:
+                return False
+
+        self.set_render_buttons_enabled(False)
+        self.btn_cancel_render.setEnabled(True)
+        self.render_aborted = False
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText("🌊 [純特效零模組] 正在分析音軌特徵與合成單曲無限基因組...")
+
+        import time
+        self.is_batch_rendering = False
+        self.single_start_time = time.time()
+
+        ok = self.render_pure_fx_mv_frame_by_frame(
+            audio_path=audio_path,
+            output_file=output_file,
+            w=w, h=h, fps=fps,
+            pure_fx_cfg=cfg,
+            show_popups=True,
+            is_batch=False
+        )
+        self.set_render_buttons_enabled(True)
+        self.btn_cancel_render.setEnabled(False)
+        return ok
+
+    def start_pure_fx_batch_rendering(self, audio_files: Optional[list] = None, audio_dir: str = "", pure_fx_cfg: Optional[dict] = None, out_dir: Optional[str] = None):
+        """
+        🌊 100% 零視覺模組 (Zero p5.js / WebGL Modules) 整座資料夾/專輯批次 4K 純特效自激渲染入口：
+        自動遍歷資料夾中所有音軌，為每一首歌演化獨一無二的 32D 無限基因組與三大導演合流劇本並逐首渲染輸出。
+        """
+        cfg = dict(pure_fx_cfg or getattr(self, "_pure_fx_active_config", {}) or {})
+        if hasattr(self, "pure_fx_studio") and not cfg:
+            cfg = self.pure_fx_studio.get_export_config()
+
+        if not audio_files:
+            audio_dir = (
+                audio_dir
+                or cfg.get("album_folder")
+                or (self.audio_dir_input.text().strip() if hasattr(self, "audio_dir_input") else "")
+            )
+            if not audio_dir or not os.path.isdir(audio_dir):
+                # 若純特效工作台已載入多首曲目則直接使用
+                studio_tracks = getattr(getattr(self, "pure_fx_studio", None), "album_tracks", [])
+                if len(studio_tracks) > 1:
+                    audio_files = list(studio_tracks)
+                else:
+                    QMessageBox.warning(self, "錯誤", "請先選擇有效的音訊來源資料夾！")
+                    return False
+            else:
+                exts = ('.mp3', '.wav', '.m4a', '.flac', '.ogg')
+                audio_files = sorted([
+                    os.path.join(audio_dir, f) for f in os.listdir(audio_dir)
+                    if f.lower().endswith(exts) and not f.startswith('.')
+                ])
+
+        audio_files = [p for p in (audio_files or []) if isinstance(p, str) and os.path.exists(p)]
+        if not audio_files:
+            QMessageBox.warning(self, "錯誤", "資料夾中沒有找到支援的音訊檔案 (.mp3, .wav, .m4a, .flac, .ogg)！")
+            return False
+
+        if not out_dir:
+            out_dir = safe_get_existing_directory(self, f"選擇純特效批次渲染影片的儲存資料夾 (共 {len(audio_files)} 首曲目)")
+            if not out_dir:
+                return False
+
+        self.set_render_buttons_enabled(False)
+        self.btn_cancel_render.setEnabled(True)
+        self.render_aborted = False
+
+        success_count = 0
+        failed_files = []
+        total_songs = len(audio_files)
+
+        import time
+        self.is_batch_rendering = True
+        self.batch_total_songs = total_songs
+        self.batch_start_time = time.time()
+        self.batch_completed_frames = 0
+
+        res_str = self.res_select.currentText()
+        if "4K" in res_str:
+            w, h = 3840, 2160
+        elif "1080p" in res_str:
+            w, h = 1920, 1080
+        else:
+            w, h = 1280, 720
+        fps = int(self.fps_select.currentText())
+
+        self.log_to_console(
+            f"\n======================================================\n"
+            f"🌊 啟動【純特效零視覺模組 · 全資料夾批次渲染】\n"
+            f"📂 待渲染總曲目數: {total_songs} 首 | 輸出目錄: {out_dir}\n"
+            f"🚫 外部視覺模組 (p5.js/WebGL): 0 個 (100% 停用)\n"
+            f"🧬 基因引擎: 5000+ 曲目零撞臉無限基因組 × 三大導演系統全面合流\n"
+            f"======================================================"
+        )
+
+        for index, track_path in enumerate(audio_files):
+            self.batch_current_idx = index
+            if self.render_aborted:
+                self.log_to_console("純特效批次渲染被使用者中止。", is_err=True)
+                break
+
+            filename = os.path.basename(track_path)
+            name, _ = os.path.splitext(filename)
+            output_file = os.path.join(out_dir, f"{name}.mp4")
+
+            self.log_to_console(f"\n--- 🌊 純特效批次處理 ({index + 1}/{total_songs}): {filename} ---")
+            self.status_lbl.setText(f"🌊 純特效批次處理 ({index + 1}/{total_songs}): {filename}")
+            if hasattr(self, "audio_input"):
+                self.audio_input.setText(track_path)
+            QApplication.processEvents()
+
+            # 檢查是否已存在完整渲染之同解析度影片 (支援 PUREFX_FORCE_RERENDER 強制重跑)
+            force_rerender = os.environ.get("PUREFX_FORCE_RERENDER", "0").lower() in ("1", "true", "yes")
+            if not force_rerender and os.path.exists(output_file) and os.path.getsize(output_file) > 1024 * 1024:
+                try:
+                    import subprocess
+                    cmd = [
+                        'ffprobe', '-v', 'error',
+                        '-select_streams', 'v:0',
+                        '-show_entries', 'stream=width,height:format=duration',
+                        '-of', 'json', output_file
+                    ]
+                    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+                    data = json.loads(res.stdout)
+                    v_dur = float(data.get('format', {}).get('duration', 0.0))
+                    streams = data.get('streams', [])
+                    vw = int(streams[0].get('width', 0)) if streams else 0
+                    vh = int(streams[0].get('height', 0)) if streams else 0
+
+                    a_dur = 0.0
+                    try:
+                        import soundfile as sf
+                        a_dur = float(sf.info(track_path).duration)
+                    except Exception:
+                        try:
+                            import librosa
+                            a_dur = float(librosa.get_duration(path=track_path))
+                        except Exception:
+                            a_dur = 0.0
+
+                    if v_dur > 0 and a_dur > 0 and abs(v_dur - a_dur) <= 1.0 and vw >= w and vh >= h:
+                        self.log_to_console(f"【跳過】偵測到已完成的高畫質純特效影片（{v_dur:.1f}秒，{vw}x{vh}），自動跳過: {filename}")
+                        success_count += 1
+                        continue
+                except Exception:
+                    pass
+
+            try:
+                ok = self.render_pure_fx_mv_frame_by_frame(
+                    audio_path=track_path,
+                    output_file=output_file,
+                    w=w, h=h, fps=fps,
+                    pure_fx_cfg=cfg,
+                    show_popups=False,
+                    is_batch=True
+                )
+            except Exception as e_pure_batch:
+                logger.exception(f"純特效批次曲目渲染異常 [{filename}]: {e_pure_batch}")
+                self.log_to_console(f"❌ 純特效批次曲目渲染異常 [{filename}]: {e_pure_batch}", is_err=True)
+                ok = False
+
+            if ok:
+                success_count += 1
+                self.log_to_console(f"✅ 純特效批次處理成功 ({index + 1}/{total_songs}): {filename} -> {output_file}")
+            else:
+                self.log_to_console(f"❌ 純特效批次處理失敗或被中止: {filename}", is_err=True)
+                failed_files.append((filename, "渲染失敗或被使用者中止"))
+
+        self.is_batch_rendering = False
+        self.set_render_buttons_enabled(True)
+        self.btn_cancel_render.setEnabled(False)
+        self.status_lbl.setText("🌊 純特效批次渲染結束")
+
+        summary = (
+            f"🌊 純特效零視覺模組批次渲染結束！\n"
+            f"成功: {success_count} / {total_songs} 首歌曲。\n"
+            f"外部視覺模組使用數: 0 個 (100% 純特效無限基因組 × 三大導演合流)"
+        )
+        if failed_files:
+            summary += "\n\n未成功清單:\n" + "\n".join([f"- {n}: {r}" for n, r in failed_files])
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QMessageBox.information(self, "純特效批次渲染結果", summary)
+        else:
+            self.log_to_console(summary)
+        return success_count > 0
+
     def start_smart_edit_rendering(self):
+        # 若已勾選「🌊 純特效零模組自激」，直接走零模組純特效渲染（支援資料夾批次與單曲）
+        if getattr(self, "pure_fx_zero_module_cb", None) and self.pure_fx_zero_module_cb.isChecked():
+            audio_dir = self.audio_dir_input.text().strip() if hasattr(self, "audio_dir_input") else ""
+            if audio_dir and os.path.isdir(audio_dir):
+                return self.start_pure_fx_batch_rendering(audio_dir=audio_dir)
+            return self.start_pure_fx_single_rendering()
+
         audio_path = self.audio_input.text().strip()
         if not audio_path:
             QMessageBox.warning(self, "錯誤", "請先選擇音樂檔案！")
@@ -12841,6 +13262,10 @@ function draw() {
         self.start_mv_rendering()
 
     def start_batch_smart_edit_rendering(self):
+        # 若已勾選「🌊 純特效零模組自激」，100% 停用視覺模組配對，直接走純特效無限基因組批次渲染
+        if getattr(self, "pure_fx_zero_module_cb", None) and self.pure_fx_zero_module_cb.isChecked():
+            return self.start_pure_fx_batch_rendering()
+
         audio_dir = self.audio_dir_input.text().strip()
         if not audio_dir or not os.path.isdir(audio_dir):
             QMessageBox.warning(self, "錯誤", "請先選擇有效的音訊來源資料夾！")
@@ -13077,6 +13502,32 @@ function draw() {
                 'quantum_tunneling': getattr(self, 'fx_cb_quantum_tunneling', None) and self.fx_cb_quantum_tunneling.isChecked(),
                 'prismatic_refraction_prism': getattr(self, 'fx_cb_prismatic_refraction_prism', None) and self.fx_cb_prismatic_refraction_prism.isChecked(),
                 'magnetic_field_lines': getattr(self, 'fx_cb_magnetic_field_lines', None) and self.fx_cb_magnetic_field_lines.isChecked(),
+                # 🌟 Row 9: 12 大對抗式會議決議物理光學與數碼拓撲解構特效
+                'anisotropic_kuwahara_flow': getattr(self, 'fx_cb_anisotropic_kuwahara_flow', None) and self.fx_cb_anisotropic_kuwahara_flow.isChecked(),
+                'photochemical_halation_weave': getattr(self, 'fx_cb_photochemical_halation_weave', None) and self.fx_cb_photochemical_halation_weave.isChecked(),
+                'thin_film_iridescence': getattr(self, 'fx_cb_thin_film_iridescence', None) and self.fx_cb_thin_film_iridescence.isChecked(),
+                'anamorphic_streak_flare': getattr(self, 'fx_cb_anamorphic_streak_flare', None) and self.fx_cb_anamorphic_streak_flare.isChecked(),
+                'birefringence_stress_glass': getattr(self, 'fx_cb_birefringence_stress_glass', None) and self.fx_cb_birefringence_stress_glass.isChecked(),
+                'schlieren_thermal_refraction': getattr(self, 'fx_cb_schlieren_thermal_refraction', None) and self.fx_cb_schlieren_thermal_refraction.isChecked(),
+                'quadtree_adaptive_subdivision': getattr(self, 'fx_cb_quadtree_adaptive_subdivision', None) and self.fx_cb_quadtree_adaptive_subdivision.isChecked(),
+                'jfa_geodesic_contour': getattr(self, 'fx_cb_jfa_geodesic_contour', None) and self.fx_cb_jfa_geodesic_contour.isChecked(),
+                'bayer_brutalist_dither': getattr(self, 'fx_cb_bayer_brutalist_dither', None) and self.fx_cb_bayer_brutalist_dither.isChecked(),
+                'ntsc_yiq_chroma_crawl': getattr(self, 'fx_cb_ntsc_yiq_chroma_crawl', None) and self.fx_cb_ntsc_yiq_chroma_crawl.isChecked(),
+                'optical_flow_codec_mosh': getattr(self, 'fx_cb_optical_flow_codec_mosh', None) and self.fx_cb_optical_flow_codec_mosh.isChecked(),
+                'cyclic_cellular_automata': getattr(self, 'fx_cb_cyclic_cellular_automata', None) and self.fx_cb_cyclic_cellular_automata.isChecked(),
+                # 🌟 Row 10: 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效
+                'physarum_slime_network': getattr(self, 'fx_cb_physarum_slime_network', None) and self.fx_cb_physarum_slime_network.isChecked(),
+                'kelvin_helmholtz_billows': getattr(self, 'fx_cb_kelvin_helmholtz_billows', None) and self.fx_cb_kelvin_helmholtz_billows.isChecked(),
+                'rayleigh_taylor_plumes': getattr(self, 'fx_cb_rayleigh_taylor_plumes', None) and self.fx_cb_rayleigh_taylor_plumes.isChecked(),
+                'karman_vortex_street': getattr(self, 'fx_cb_karman_vortex_street', None) and self.fx_cb_karman_vortex_street.isChecked(),
+                'particle_lenia_life': getattr(self, 'fx_cb_particle_lenia_life', None) and self.fx_cb_particle_lenia_life.isChecked(),
+                'boids_flocking_murmuration': getattr(self, 'fx_cb_boids_flocking_murmuration', None) and self.fx_cb_boids_flocking_murmuration.isChecked(),
+                'aizawa_attractor_stream': getattr(self, 'fx_cb_aizawa_attractor_stream', None) and self.fx_cb_aizawa_attractor_stream.isChecked(),
+                'leapfrog_vortex_rings': getattr(self, 'fx_cb_leapfrog_vortex_rings', None) and self.fx_cb_leapfrog_vortex_rings.isChecked(),
+                'acoustic_cavitation_bubbles': getattr(self, 'fx_cb_acoustic_cavitation_bubbles', None) and self.fx_cb_acoustic_cavitation_bubbles.isChecked(),
+                'ballistic_laser_shrapnel': getattr(self, 'fx_cb_ballistic_laser_shrapnel', None) and self.fx_cb_ballistic_laser_shrapnel.isChecked(),
+                'marangoni_tears_flow': getattr(self, 'fx_cb_marangoni_tears_flow', None) and self.fx_cb_marangoni_tears_flow.isChecked(),
+                'chladni_sand_aggregation': getattr(self, 'fx_cb_chladni_sand_aggregation', None) and self.fx_cb_chladni_sand_aggregation.isChecked(),
                 'bypass_downscale': self.native_4k_cb.isChecked()
             }
             
@@ -13120,7 +13571,21 @@ function draw() {
     # MV Rendering Pipeline (Offline 4K Render Engine)
     # ----------------------------------------------------
     def start_mv_rendering(self):
+        audio_dir = self.audio_dir_input.text().strip() if hasattr(self, "audio_dir_input") else ""
+        # 1. 若已啟用「🌊 純特效零模組自激」，100% 停用所有外部視覺模組，直接進入純特效渲染（自動識別全資料夾批次或單曲）
+        if getattr(self, "pure_fx_zero_module_cb", None) and self.pure_fx_zero_module_cb.isChecked():
+            if audio_dir and os.path.isdir(audio_dir):
+                return self.start_pure_fx_batch_rendering(audio_dir=audio_dir)
+            studio_tracks = getattr(getattr(self, "pure_fx_studio", None), "album_tracks", [])
+            if len(studio_tracks) > 1:
+                return self.start_pure_fx_batch_rendering(audio_files=list(studio_tracks))
+            return self.start_pure_fx_single_rendering()
+
         audio_path = self.audio_input.text().strip()
+        # 2. 若已選擇「批次資料夾」且未額外指定其他目錄單曲，點擊一鍵渲染時自動執行全資料夾批次渲染
+        if audio_dir and os.path.isdir(audio_dir) and (not audio_path or os.path.dirname(audio_path) == audio_dir):
+            return self.start_batch_smart_edit_rendering()
+
         if not audio_path:
             QMessageBox.warning(self, "錯誤", "請先選擇音樂檔案！")
             return
@@ -13140,7 +13605,7 @@ function draw() {
         
         # 讀取歷史審計與 Gatekeeper 隔離清單，防止已知崩潰模組進入渲染候選池
         known_quarantine_modules = set()
-        for q_rep in ['audit_quarantine_report_20260925.json', 'audit_quarantine_latest_batches_report.json', 'audit_quarantine_batch_165248_report.json', 'audit_quarantine_batch_20261009_153406_report.json']:
+        for q_rep in ['audit_quarantine_report_rebuilt.json', 'audit_quarantine_report_20260925.json', 'audit_quarantine_latest_batches_report.json', 'audit_quarantine_batch_165248_report.json', 'audit_quarantine_batch_20261009_153406_report.json']:
             q_path = os.path.join(workspace_dir, q_rep)
             if os.path.exists(q_path):
                 try:
@@ -13301,6 +13766,32 @@ function draw() {
                 'quantum_tunneling': getattr(self, 'fx_cb_quantum_tunneling', None) and self.fx_cb_quantum_tunneling.isChecked(),
                 'prismatic_refraction_prism': getattr(self, 'fx_cb_prismatic_refraction_prism', None) and self.fx_cb_prismatic_refraction_prism.isChecked(),
                 'magnetic_field_lines': getattr(self, 'fx_cb_magnetic_field_lines', None) and self.fx_cb_magnetic_field_lines.isChecked(),
+                # 🌟 Row 9: 12 大對抗式會議決議物理光學與數碼拓撲解構特效
+                'anisotropic_kuwahara_flow': getattr(self, 'fx_cb_anisotropic_kuwahara_flow', None) and self.fx_cb_anisotropic_kuwahara_flow.isChecked(),
+                'photochemical_halation_weave': getattr(self, 'fx_cb_photochemical_halation_weave', None) and self.fx_cb_photochemical_halation_weave.isChecked(),
+                'thin_film_iridescence': getattr(self, 'fx_cb_thin_film_iridescence', None) and self.fx_cb_thin_film_iridescence.isChecked(),
+                'anamorphic_streak_flare': getattr(self, 'fx_cb_anamorphic_streak_flare', None) and self.fx_cb_anamorphic_streak_flare.isChecked(),
+                'birefringence_stress_glass': getattr(self, 'fx_cb_birefringence_stress_glass', None) and self.fx_cb_birefringence_stress_glass.isChecked(),
+                'schlieren_thermal_refraction': getattr(self, 'fx_cb_schlieren_thermal_refraction', None) and self.fx_cb_schlieren_thermal_refraction.isChecked(),
+                'quadtree_adaptive_subdivision': getattr(self, 'fx_cb_quadtree_adaptive_subdivision', None) and self.fx_cb_quadtree_adaptive_subdivision.isChecked(),
+                'jfa_geodesic_contour': getattr(self, 'fx_cb_jfa_geodesic_contour', None) and self.fx_cb_jfa_geodesic_contour.isChecked(),
+                'bayer_brutalist_dither': getattr(self, 'fx_cb_bayer_brutalist_dither', None) and self.fx_cb_bayer_brutalist_dither.isChecked(),
+                'ntsc_yiq_chroma_crawl': getattr(self, 'fx_cb_ntsc_yiq_chroma_crawl', None) and self.fx_cb_ntsc_yiq_chroma_crawl.isChecked(),
+                'optical_flow_codec_mosh': getattr(self, 'fx_cb_optical_flow_codec_mosh', None) and self.fx_cb_optical_flow_codec_mosh.isChecked(),
+                'cyclic_cellular_automata': getattr(self, 'fx_cb_cyclic_cellular_automata', None) and self.fx_cb_cyclic_cellular_automata.isChecked(),
+                # 🌟 Row 10: 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效
+                'physarum_slime_network': getattr(self, 'fx_cb_physarum_slime_network', None) and self.fx_cb_physarum_slime_network.isChecked(),
+                'kelvin_helmholtz_billows': getattr(self, 'fx_cb_kelvin_helmholtz_billows', None) and self.fx_cb_kelvin_helmholtz_billows.isChecked(),
+                'rayleigh_taylor_plumes': getattr(self, 'fx_cb_rayleigh_taylor_plumes', None) and self.fx_cb_rayleigh_taylor_plumes.isChecked(),
+                'karman_vortex_street': getattr(self, 'fx_cb_karman_vortex_street', None) and self.fx_cb_karman_vortex_street.isChecked(),
+                'particle_lenia_life': getattr(self, 'fx_cb_particle_lenia_life', None) and self.fx_cb_particle_lenia_life.isChecked(),
+                'boids_flocking_murmuration': getattr(self, 'fx_cb_boids_flocking_murmuration', None) and self.fx_cb_boids_flocking_murmuration.isChecked(),
+                'aizawa_attractor_stream': getattr(self, 'fx_cb_aizawa_attractor_stream', None) and self.fx_cb_aizawa_attractor_stream.isChecked(),
+                'leapfrog_vortex_rings': getattr(self, 'fx_cb_leapfrog_vortex_rings', None) and self.fx_cb_leapfrog_vortex_rings.isChecked(),
+                'acoustic_cavitation_bubbles': getattr(self, 'fx_cb_acoustic_cavitation_bubbles', None) and self.fx_cb_acoustic_cavitation_bubbles.isChecked(),
+                'ballistic_laser_shrapnel': getattr(self, 'fx_cb_ballistic_laser_shrapnel', None) and self.fx_cb_ballistic_laser_shrapnel.isChecked(),
+                'marangoni_tears_flow': getattr(self, 'fx_cb_marangoni_tears_flow', None) and self.fx_cb_marangoni_tears_flow.isChecked(),
+                'chladni_sand_aggregation': getattr(self, 'fx_cb_chladni_sand_aggregation', None) and self.fx_cb_chladni_sand_aggregation.isChecked(),
                 'bypass_downscale': self.native_4k_cb.isChecked()
             }
         
@@ -13309,6 +13800,590 @@ function draw() {
 
     def cancel_mv_rendering(self):
         self.render_aborted = True
+
+    def render_pure_fx_mv_frame_by_frame(
+        self,
+        audio_path: str,
+        output_file: str,
+        w: int,
+        h: int,
+        fps: int,
+        pure_fx_cfg: Optional[dict] = None,
+        show_popups: bool = True,
+        is_batch: bool = False,
+    ) -> bool:
+        """
+        🌊 100% 零視覺模組 (Zero p5.js / Zero WebGL / Zero QWebEngineView) 原生純特效 4K 離線渲染管線：
+        - 絕不讀取 custom_visuals/*.json，絕不啟動 QWebEngineView 沙盒
+        - 為每一首曲目決定性合成專屬 32D 無限基因組 (PureFXSongGenome) 與三大導演合流劇本 (PureFXUnifiedDirectorBridge)
+        - 由 AutonomousPureFXEngine 直接從虛無光場自激產出 RGB24 影格並串流至 FFmpeg VideoToolbox 硬體編碼器
+        """
+        import bisect as _bisect_mod
+        import subprocess
+        import threading
+        import queue as _queue_mod
+        import time as _time_mod
+        import math
+        import gc
+        import platform
+        import importlib
+        import pure_fx_genome as _pfx_genome_mod
+        import pure_fx_volumetric_3d as _pfx_vol3d_mod
+        import post_processor as _pfx_pp_mod
+        try:
+            importlib.reload(_pfx_genome_mod)
+            importlib.reload(_pfx_vol3d_mod)
+            importlib.reload(_pfx_pp_mod)
+        except Exception as _reload_err:
+            logger.debug(f"Pure-FX hot reload skipped: {_reload_err}")
+        from post_processor import AutonomousPureFXEngine
+        from pure_fx_genome import PureFXGenomeComposer
+
+        cfg = dict(pure_fx_cfg or getattr(self, "_pure_fx_active_config", {}) or {})
+        genre_sel = self.genre_select.currentText() if hasattr(self, "genre_select") else "Auto (自動偵測)"
+        path_lower = str(audio_path).lower()
+        ambient_keywords = ("ambient", "drone", "meditative", "chill", "downtempo", "atmospheric", "sleep", "new_age", "new age")
+        if ("auto" in genre_sel.lower()) and (cfg.get("mode") == "ambient" or any(k in path_lower for k in ambient_keywords)):
+            genre_sel = "Ambient (環境冥想)"
+
+        # Step 1: 音軌多維聲學特徵與曲式分鏡分析
+        try:
+            detector = AudioBeatDetector()
+            analysis = detector.analyze(audio_path, genre_sel)
+            resolved_genre = analysis.get("genre_key", analysis.get("genre", "generic")).lower().strip()
+            if hasattr(self, "lbl_genre_badge"):
+                disp_genre = analysis.get("genre", resolved_genre.capitalize())
+                bpm_val = analysis.get("bpm", 120.0)
+                arousal_pct = int(analysis.get("arousal", 0.5) * 100)
+                self.lbl_genre_badge.setText(f"🎵 [純特效零模組] {disp_genre} | {bpm_val:.1f} BPM | 能量: {arousal_pct}%")
+        except Exception as e:
+            if show_popups:
+                QMessageBox.critical(self, "分析失敗", f"音軌分析失敗: {e}")
+            self.log_to_console(f"音軌分析失敗: {e}", is_err=True)
+            return False
+
+        bpm = float(analysis.get("bpm", 120.0))
+        beat_timestamps = analysis.get("beat_timestamps", [])
+        duration = float(analysis.get("duration", 180.0))
+        storyboard = analysis.get("storyboard", [])
+        filter_dynamics = analysis.get("filter_dynamics", {})
+        total_frames = max(1, int(duration * fps))
+
+        # 解析內部渲染解析度 (純特效 3D 模式預設強制開啟 1:1 原生 4K 3840x2160 直出，杜絕 1080p 升頻模糊)
+        render_w, render_h = w, h
+        native_4k_widget = getattr(self, "native_4k_cb", None)
+        native_4k = bool(cfg.get("native_4k", True)) if (native_4k_widget is None or native_4k_widget.isChecked()) else False
+        if (w > 1920 or h > 1080) and not native_4k:
+            aspect_ratio = w / h
+            if aspect_ratio >= 1.0:
+                render_w = 1920
+                render_h = int(1920 / aspect_ratio)
+            else:
+                render_h = 1080
+                render_w = int(1080 * aspect_ratio)
+            render_w = (render_w // 2) * 2
+            render_h = (render_h // 2) * 2
+
+        # Step 2: 初始化零模組純特效引擎 + 合成單曲專屬無限基因組 × 三大導演合流劇本
+        is_ambient_track = any(
+            k in str(resolved_genre).lower() or k in path_lower
+            for k in ambient_keywords
+        )
+        mode = cfg.get("mode") or ("ambient" if is_ambient_track else "kinetic")
+        preset_id = cfg.get("preset_id") or AutonomousPureFXEngine.GENOME_PRESET_ID
+
+        from art_director_sentinel import ArtDirectorSentinel
+        if not hasattr(self, "art_director") or self.art_director is None:
+            self.art_director = ArtDirectorSentinel(workspace_dir=workspace_dir)
+
+        pure_engine = AutonomousPureFXEngine(
+            seed_string=audio_path,
+            preset_id="turrell_ganzfeld" if preset_id == AutonomousPureFXEngine.GENOME_PRESET_ID else preset_id,
+            mode=mode,
+        )
+        if isinstance(cfg.get("params"), dict):
+            pure_engine.update_params(cfg["params"])
+
+        # 為每首曲目依據 canonical_song_key 合成唯一基因組與三大導演合流劇本
+        song_key = PureFXGenomeComposer.canonical_song_key(audio_path)
+        audio_fp = {
+            "bpm": bpm,
+            "energy": float(analysis.get("arousal", 0.35 if mode == "ambient" else 0.65)),
+            "source_path": audio_path,
+        }
+        genome = pure_engine.compose_genome_for_song(
+            song_key,
+            mode=mode,
+            audio_fp=audio_fp,
+            audio_telemetry=analysis,
+            total_duration=duration,
+        )
+        # 若使用者於單曲模式下明確指定了 6 大經典母題之一，保留其母題算子鏈並同時享有三大導演合流調度
+        if (not is_batch) and preset_id in AutonomousPureFXEngine.AUTOPOIETIC_PRESETS:
+            preset_stack = list(AutonomousPureFXEngine.AUTOPOIETIC_PRESETS[preset_id].get("fx_stack", []))
+            if preset_stack:
+                genome.fx_stack = preset_stack
+                pure_engine.orchestrate_with_directors(audio_telemetry=analysis, total_duration=duration)
+        if isinstance(cfg.get("params"), dict):
+            pure_engine.update_params(cfg["params"])
+
+        # 即時同步三大導演合流劇本至 UI 通告單面板
+        if pure_engine.director_bridge is not None:
+            d_script = pure_engine.director_bridge.director_script
+            self.current_director_script = d_script
+            if hasattr(self, "call_sheet_widget") and self.call_sheet_widget is not None:
+                try:
+                    self.call_sheet_widget.update_call_sheet(d_script, d_script.get("shot_list", []), audio_features=analysis)
+                except Exception:
+                    pass
+
+        # 建立專屬渲染日誌
+        _render_log_path = output_file.rsplit(".", 1)[0] + "_render.log"
+        _file_handler = logging.FileHandler(_render_log_path, encoding="utf-8")
+        _file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(_file_handler)
+
+        d_script = pure_engine.director_bridge.director_script if pure_engine.director_bridge else {}
+        basis_title_str = getattr(genome, "basis_title", getattr(genome, "title", ""))
+        harmony_title_str = getattr(genome, "harmony_title", "")
+        logger.info("=== 🌊 純特效零視覺模組渲染開始 (PURE-FX 3D VOLUMETRIC & 6-DOF CAMERA RENDER) ===")
+        logger.info(f"輸出檔案: {output_file}")
+        logger.info(f"外部視覺模組數量: 0 (100% 停用 p5.js / WebGL 視覺模組)")
+        logger.info(f"單曲無限基因組 ID: {genome.genome_id} | 基底光場: {basis_title_str} | 色度調和: {harmony_title_str}")
+        logger.info(f"主算子鏈: {genome.fx_stack} | 儲備相變算子: {genome.fx_reserve}")
+        logger.info(f"三大導演合流: L1={d_script.get('theme_archetype', '')} | L3母題={d_script.get('chronos_motif_title', '')}")
+        logger.info(f"3D 體積粒子與流體 + 6-DOF 電影攝影機 + 五層體積燈光系統: 已啟用 (262,144 顆 3D 物理粒子 / 1,100,000+ 顆 Krakatoa 點雲微粒簇 × 原生解析度 {render_w}x{render_h} × 母體={genome.world_matrix})")
+
+        self.log_to_console(
+            f"🌊 [純特效 3D 體積粒子與流體引擎] 外部視覺模組 = 0 個 (無 p5.js / 無 WebEngine)\n"
+            f"🧬 曲目專屬基因組: [{genome.genome_id}] {genome.title} | 算子鏈: {' → '.join(genome.fx_stack)}\n"
+            f"🎬 三大導演 × 6-DOF 攝影機 × 五層體積燈光: L1「{d_script.get('theme_archetype', '')}」× L3「{d_script.get('chronos_motif_title', '')}」"
+        )
+
+        # 提取時間軸聲學特徵序列
+        times = filter_dynamics.get("times", [])
+        lowpass = filter_dynamics.get("lowpass", [])
+        highpass = filter_dynamics.get("highpass", [])
+        mid_ratio = filter_dynamics.get("mid_ratio", [])
+        fd_silence_fade = filter_dynamics.get("silence_fade", [])
+        fd_percussive = filter_dynamics.get("percussive", [])
+        fd_harmonic = filter_dynamics.get("harmonic", [])
+        fd_ethereal = filter_dynamics.get("ethereal_index", [])
+        fd_sub_bass = filter_dynamics.get("sub_bass_ratio", [])
+        fd_roughness = filter_dynamics.get("roughness", [])
+        fd_bass_ratio = filter_dynamics.get("bass_ratio", [])
+        fd_centroid_norm = filter_dynamics.get("centroid_norm", [])
+        fd_stereo_width = filter_dynamics.get("stereo_width", [])
+        fd_bass_energy = filter_dynamics.get("bass_energy", [])
+        fd_mid_energy = filter_dynamics.get("mid_energy", [])
+        fd_high_energy = filter_dynamics.get("high_energy", [])
+        fd_chord_name = filter_dynamics.get("chord_name", [])
+        fd_chord_hue = filter_dynamics.get("chord_hue", [])
+        fd_chord_saturation = filter_dynamics.get("chord_saturation", [])
+        fd_chord_brightness = filter_dynamics.get("chord_brightness", [])
+
+        def get_full_telemetry_at_time(t_val: float) -> dict:
+            if times is None or len(times) == 0:
+                return {
+                    "sub_bass": 0.52, "harmonic": 0.60, "ethereal": 0.65,
+                    "percussive": 0.25, "roughness": 0.22, "stereo_width": 0.75,
+                    "centroid": 0.48, "chord_brightness": 0.55, "lowpass": 0.5,
+                }
+            idx = max(0, min(_bisect_mod.bisect_right(times, t_val) - 1, len(times) - 1))
+            cent_v = fd_centroid_norm[idx] if idx < len(fd_centroid_norm) else 0.45
+            rough_v = fd_roughness[idx] if idx < len(fd_roughness) else 0.22
+            bass_v = fd_bass_energy[idx] if idx < len(fd_bass_energy) else (fd_bass_ratio[idx] if idx < len(fd_bass_ratio) else 0.5)
+            mid_v = fd_mid_energy[idx] if idx < len(fd_mid_energy) else (mid_ratio[idx] if idx < len(mid_ratio) else 0.5)
+            high_v = fd_high_energy[idx] if idx < len(fd_high_energy) else 0.4
+            return {
+                "silence_fade": fd_silence_fade[idx] if idx < len(fd_silence_fade) else 0.0,
+                "percussive": fd_percussive[idx] if idx < len(fd_percussive) else 0.2,
+                "harmonic": fd_harmonic[idx] if idx < len(fd_harmonic) else 0.6,
+                "ethereal": fd_ethereal[idx] if idx < len(fd_ethereal) else 0.65,
+                "sub_bass": fd_sub_bass[idx] if idx < len(fd_sub_bass) else bass_v,
+                "bass": bass_v,
+                "bass_energy": bass_v,
+                "mid": mid_v,
+                "high": high_v,
+                "roughness": rough_v,
+                "lowpass": lowpass[idx] if idx < len(lowpass) else max(0.0, 1.0 - cent_v),
+                "highpass": highpass[idx] if idx < len(highpass) else 0.0,
+                "chord_name": fd_chord_name[idx] if idx < len(fd_chord_name) else "N.C.",
+                "chord_hue": fd_chord_hue[idx] if idx < len(fd_chord_hue) else genome.base_hue,
+                "chord_saturation": fd_chord_saturation[idx] if idx < len(fd_chord_saturation) else 0.3,
+                "chord_brightness": fd_chord_brightness[idx] if idx < len(fd_chord_brightness) else 0.55,
+                "centroid": cent_v,
+                "stereo_width": fd_stereo_width[idx] if idx < len(fd_stereo_width) else 0.75,
+                "bpm": bpm,
+            }
+
+        def get_section_name_at_time(t_val: float) -> str:
+            for sec in storyboard:
+                if float(sec.get("start", 0.0)) <= t_val <= float(sec.get("end", 0.0)):
+                    return str(sec.get("section", "Verse"))
+            return "Verse"
+
+        # Step 3: 啟動 FFmpeg VideoToolbox 硬體編碼管道
+        ffmpeg_bin = "ffmpeg"
+        for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]:
+            if os.path.exists(p):
+                ffmpeg_bin = p
+                break
+
+        ffmpeg_cmd = [
+            ffmpeg_bin, "-y",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "-s", f"{render_w}x{render_h}",
+            "-r", str(fps),
+            "-i", "-",
+        ]
+        if audio_path and os.path.exists(audio_path):
+            ffmpeg_cmd.extend(["-i", audio_path])
+
+        if platform.system() == "Darwin":
+            ffmpeg_cmd.extend([
+                "-c:v", "h264_videotoolbox",
+                "-pix_fmt", "nv12",
+                "-b:v", "60M" if w > 1920 else "25M",
+                "-allow_sw", "1",
+            ])
+            if render_w != w or render_h != h:
+                ffmpeg_cmd.extend(["-vf", f"scale={w}:{h}:flags=lanczos,format=nv12"])
+            else:
+                ffmpeg_cmd.extend(["-vf", "format=nv12"])
+        else:
+            ffmpeg_cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            if render_w != w or render_h != h:
+                ffmpeg_cmd.extend(["-vf", f"scale={w}:{h}:flags=lanczos"])
+            ffmpeg_cmd.extend(["-preset", "medium", "-crf", "16"])
+
+        if audio_path and os.path.exists(audio_path):
+            ffmpeg_cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+        else:
+            ffmpeg_cmd.extend(["-an"])
+        ffmpeg_cmd.append(output_file)
+
+        try:
+            ffmpeg_process = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                bufsize=8388608,
+            )
+        except Exception as e:
+            if show_popups:
+                QMessageBox.critical(self, "錯誤", f"無法啟動 FFmpeg: {e}")
+            self.log_to_console(f"無法啟動 FFmpeg: {e}", is_err=True)
+            logger.removeHandler(_file_handler)
+            _file_handler.close()
+            return False
+
+        ffmpeg_stderr_accumulator = []
+        def _read_stderr():
+            try:
+                while True:
+                    line = ffmpeg_process.stderr.readline()
+                    if not line:
+                        break
+                    ffmpeg_stderr_accumulator.append(line.decode("utf-8", errors="ignore"))
+                    if len(ffmpeg_stderr_accumulator) > 100:
+                        del ffmpeg_stderr_accumulator[:50]
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+        stderr_thread.start()
+
+        _frame_queue = _queue_mod.Queue(maxsize=4)
+        _writer_error = [None]
+
+        def _writer_fn():
+            while True:
+                item = _frame_queue.get()
+                if item is None:
+                    break
+                try:
+                    ffmpeg_process.stdin.write(item)
+                except Exception as e:
+                    _writer_error[0] = str(e)
+                    break
+                finally:
+                    _frame_queue.task_done()
+
+        writer_thread = threading.Thread(target=_writer_fn, daemon=True)
+        writer_thread.start()
+
+        self.progress_bar.setMaximum(total_frames)
+        song_start_time = _time_mod.time()
+        beat_energy = 0.35
+
+        def _format_hms(seconds: float) -> str:
+            if seconds > 3600:
+                return f"{int(seconds // 3600)}小時{int((seconds % 3600) // 60)}分{int(seconds % 60)}秒"
+            return f"{int(seconds // 60)}分{int(seconds % 60)}秒"
+
+        def _update_status(frame_idx: int):
+            p_curr = (frame_idx + 1) / total_frames
+            percent = int(p_curr * 100)
+            now = _time_mod.time()
+            song_elapsed = now - song_start_time
+            song_eta_str = ""
+            speed_str = ""
+            if p_curr > 0.01 and song_elapsed > 1.0:
+                song_eta_sec = ((1.0 - p_curr) / p_curr) * song_elapsed
+                song_eta_str = f"本首剩餘: {_format_hms(song_eta_sec)}"
+                fps_rate = (frame_idx + 1) / song_elapsed
+                speed_str = f" ({fps_rate:.1f} 幀/秒)"
+
+            tele = pure_engine.last_telemetry
+            dir_badge = f" [{tele.get('dialectical_stage', '')}]" if tele.get("dialectical_stage") else ""
+            if getattr(self, "is_batch_rendering", False):
+                b_idx = getattr(self, "batch_current_idx", 0)
+                t_songs = getattr(self, "batch_total_songs", 1)
+                b_start = getattr(self, "batch_start_time", None)
+                total_eta_str = ""
+                if b_start is not None:
+                    b_elapsed = now - b_start
+                    done_equiv = b_idx + p_curr
+                    if done_equiv > 0.01 and b_elapsed > 1.5:
+                        t_eta = ((t_songs - done_equiv) / done_equiv) * b_elapsed
+                        total_eta_str = f"全部剩餘: {_format_hms(t_eta)}"
+                eta_comb = " | ".join([s for s in [song_eta_str, total_eta_str] if s])
+                if eta_comb:
+                    eta_comb = f" | {eta_comb}"
+                s_name = os.path.basename(audio_path)
+                self.status_lbl.setText(
+                    f"🌊 純特效批次 ({b_idx + 1}/{t_songs}) [{genome.genome_id}]{dir_badge} - {s_name} | "
+                    f"進度: {percent}% ({frame_idx + 1}/{total_frames} 幀){speed_str}{eta_comb}"
+                )
+            else:
+                eta_comb = f" | {song_eta_str}" if song_eta_str else ""
+                self.status_lbl.setText(
+                    f"🌊 純特效零模組編碼中 [{genome.genome_id}]{dir_badge}: {percent}% ({frame_idx + 1}/{total_frames} 幀){speed_str}{eta_comb}"
+                )
+
+        # Step 4: 逐幀純特效自激合成迴圈 (Zero-Visual-Module Native Autopoietic Loop)
+        for i in range(total_frames):
+            if i % 5 == 0:
+                QApplication.processEvents()
+
+            if self.render_aborted:
+                self.log_to_console("🛑 使用者中止純特效渲染任務。", is_err=True)
+                try:
+                    while not _frame_queue.empty():
+                        _frame_queue.get_nowait()
+                        _frame_queue.task_done()
+                except Exception:
+                    pass
+                try:
+                    _frame_queue.put(None, timeout=0.5)
+                except Exception:
+                    pass
+                try:
+                    ffmpeg_process.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    ffmpeg_process.kill()
+                except Exception:
+                    pass
+                try:
+                    writer_thread.join(timeout=1.0)
+                except Exception:
+                    pass
+                logger.removeHandler(_file_handler)
+                _file_handler.close()
+                return False
+
+            t = i * (1.0 / fps)
+            t_prev = (i - 1) * (1.0 / fps) if i > 0 else 0.0
+            audio_feats = get_full_telemetry_at_time(t)
+            perc_env = float(audio_feats.get("percussive", 0.2))
+            bass_env = float(audio_feats.get("bass_energy", 0.4))
+
+            is_beat = False
+            if beat_timestamps is not None and len(beat_timestamps) > 0:
+                bt_idx = _bisect_mod.bisect_right(beat_timestamps, t_prev)
+                if bt_idx < len(beat_timestamps) and beat_timestamps[bt_idx] <= t:
+                    is_beat = True
+                    beat_energy = 1.0
+                else:
+                    beat_energy = max(0.0, beat_energy * 0.90, perc_env * 0.85, bass_env * 0.70)
+            else:
+                beat_energy = 0.35 + 0.25 * math.sin(t * 0.45)
+
+            sec_name = get_section_name_at_time(t)
+            audio_feats["is_beat"] = is_beat
+            audio_feats["beat_energy"] = beat_energy
+            if hasattr(self, "art_director") and self.art_director is not None:
+                active_trims = getattr(self.art_director, "active_trims", None)
+                if isinstance(active_trims, dict) and active_trims:
+                    audio_feats["art_director_trims"] = dict(active_trims)
+                    audio_feats["shadow_boost"] = active_trims.get("shadow_boost", 0.0)
+                    audio_feats["soft_knee_factor"] = active_trims.get("soft_knee_factor", 0.90)
+                    audio_feats["geom_boost"] = active_trims.get("geom_boost", 1.0)
+
+            # 核心：直接由 AutonomousPureFXEngine 產出原生 RGB24 NumPy 陣列
+            rgb_np = pure_engine.render_frame(
+                w=render_w,
+                h=render_h,
+                t=t,
+                is_beat=is_beat,
+                beat_energy=beat_energy,
+                audio_feats=audio_feats,
+                section_name=sec_name,
+            )
+
+            # 🎨 AI 數位藝術總監非阻塞幀抽樣與實時品質把關 (每 60 幀抽樣一次，評估 DOVER/VBench 六維美學與閉環自癒)
+            if i % 60 == 0 or i == 30:
+                if hasattr(self, "art_director") and self.art_director is not None:
+                    try:
+                        from shot_plan_ir import infer_rupture_token
+                        _rt = infer_rupture_token(
+                            sec_name,
+                            composite_tension=float(audio_feats.get("energy", audio_feats.get("sub_bass", 0.5))),
+                        ).to_dict()
+                        qc_rec = self.art_director.inspect_frame(
+                            frame_rgb=rgb_np,
+                            frame_idx=i,
+                            total_frames=total_frames,
+                            track_name=os.path.basename(audio_path),
+                            world_matrix=getattr(genome, "world_matrix", ""),
+                            dialectical_stage=pure_engine.last_telemetry.get("dialectical_stage", ""),
+                            audio_feats=audio_feats,
+                            rupture_token=_rt,
+                        )
+                        active_trims = getattr(self.art_director, "active_trims", None) or (
+                            qc_rec.get("active_trims") if isinstance(qc_rec, dict) else None
+                        )
+                        if isinstance(active_trims, dict) and active_trims and hasattr(pure_engine, "update_params"):
+                            pure_engine.update_params({
+                                "shadow_boost": active_trims.get("shadow_boost", 0.0),
+                                "soft_knee_factor": active_trims.get("soft_knee_factor", 0.90),
+                                "geom_boost": active_trims.get("geom_boost", 1.0),
+                                "circuit_breaker": active_trims.get("circuit_breaker", False),
+                            })
+                    except Exception:
+                        pass
+
+            # 定期儲存品質快照
+            if i % 300 == 0 or i == 30 or i == total_frames - 30:
+                try:
+                    shot_dir = os.path.join(workspace_dir, "render_output", "snapshots")
+                    os.makedirs(shot_dir, exist_ok=True)
+                    song_slug = os.path.splitext(os.path.basename(audio_path))[0]
+                    shot_path = os.path.join(shot_dir, f"{song_slug}_purefx_frame_{i:05d}.png")
+                    Image.fromarray(rgb_np, "RGB").save(shot_path)
+                except Exception:
+                    pass
+
+            if _writer_error[0]:
+                self.log_to_console(f"FFmpeg 寫入錯誤: {_writer_error[0]}", is_err=True)
+                break
+
+            while _frame_queue.full():
+                if self.render_aborted:
+                    break
+                QApplication.processEvents()
+                _time_mod.sleep(0.004)
+
+            try:
+                _frame_queue.put(rgb_np.tobytes(), block=False)
+            except Exception as e:
+                self.log_to_console(f"寫入影格佇列失敗: {e}", is_err=True)
+                break
+
+            if i % 200 == 0 and i > 0:
+                gc.collect()
+
+            self.progress_bar.setValue(i + 1)
+            _update_status(i)
+            if i % 30 == 0:
+                tele = pure_engine.last_telemetry
+                morph_str = " [🔀同胚跨鏡漸變]" if tele.get("in_homeomorphic_transition") else ""
+                self.log_to_console(
+                    f"🌊 純特效幀 {i+1}/{total_frames} | 基因={genome.genome_id} | "
+                    f"幕次={tele.get('dialectical_stage', sec_name)}{morph_str} | "
+                    f"算子={tele.get('active_fx', [])}"
+                )
+
+        if getattr(self, "is_batch_rendering", False):
+            self.batch_completed_frames = getattr(self, "batch_completed_frames", 0) + total_frames
+
+        if not _writer_error[0] and writer_thread.is_alive():
+            try:
+                _frame_queue.put(None, timeout=1.0)
+            except Exception:
+                pass
+        try:
+            ffmpeg_process.stdin.close()
+        except Exception:
+            pass
+        try:
+            writer_thread.join(timeout=3.0)
+            ffmpeg_process.wait(timeout=30.0)
+            stderr_thread.join(timeout=2.0)
+        except Exception:
+            pass
+
+        success = (not self.render_aborted) and (ffmpeg_process.returncode == 0)
+        if hasattr(self, "art_director") and self.art_director is not None:
+            try:
+                self.art_director.generate_aesthetic_certificate(track_title=os.path.basename(audio_path))
+            except TypeError:
+                try:
+                    self.art_director.generate_aesthetic_certificate(
+                        track_name=os.path.basename(audio_path),
+                        total_frames=total_frames,
+                        duration_sec=duration,
+                        out_dir=os.path.dirname(output_file) if output_file else None,
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if success:
+            render_metadata = {
+                "pure_fx_zero_module": True,
+                "genome_id": genome.genome_id,
+                "genome_title": genome.title,
+                "auteur_theme": d_script.get("theme_archetype", ""),
+                "chronos_motif": d_script.get("chronos_motif_title", ""),
+                "fx_stack": list(genome.fx_stack),
+                "fx_reserve": list(genome.fx_reserve),
+                "bpm": bpm,
+                "duration": duration,
+                "audio_path": audio_path,
+                "genre": resolved_genre,
+                "resolution": f"{w}x{h}",
+                "fps": fps,
+                "total_frames": total_frames,
+                "visual_modules": [],
+                "output_file": output_file,
+            }
+            logger.info("=== RENDER_METADATA_JSON ===")
+            logger.info(json.dumps(render_metadata, ensure_ascii=False))
+            self.log_to_console(f"✅ [純特效零模組] 影片成功導出！({genome.genome_id}) -> {output_file}")
+            self.status_lbl.setText("🌊 純特效零模組渲染成功！")
+            if show_popups and not is_batch:
+                QMessageBox.information(
+                    self,
+                    "純特效渲染完成",
+                    f"🌊 4K 純特效零視覺模組 MV 渲染成功！\n\n"
+                    f"• 檔案路徑: {output_file}\n"
+                    f"• 外部視覺模組使用數: 0 個\n"
+                    f"• 單曲專屬基因組: {genome.genome_id} ({genome.title})\n"
+                    f"• 三大導演合流: {d_script.get('theme_archetype', '')} × {d_script.get('chronos_motif_title', '')}",
+                )
+        else:
+            err_tail = "".join(ffmpeg_stderr_accumulator[-10:])
+            self.log_to_console(f"❌ 純特效渲染失敗: {err_tail}", is_err=True)
+
+        logger.removeHandler(_file_handler)
+        _file_handler.close()
+        return success
 
     def render_mv_frame_by_frame(self, audio_path, genre, visuals_data, output_file, w, h, fps, trans_sec, fx_prob=1.0, fx_flags=None, show_popups=True, is_batch=False, used_themes=None):
         visuals_data = [v for v in (visuals_data or []) if isinstance(v, dict) and bool(v.get('code'))]
@@ -13384,6 +14459,30 @@ function draw() {
                 'quantum_tunneling': True,
                 'prismatic_refraction_prism': True,
                 'magnetic_field_lines': True,
+                'anisotropic_kuwahara_flow': True,
+                'photochemical_halation_weave': True,
+                'thin_film_iridescence': True,
+                'anamorphic_streak_flare': True,
+                'birefringence_stress_glass': True,
+                'schlieren_thermal_refraction': True,
+                'quadtree_adaptive_subdivision': True,
+                'jfa_geodesic_contour': True,
+                'bayer_brutalist_dither': True,
+                'ntsc_yiq_chroma_crawl': True,
+                'optical_flow_codec_mosh': True,
+                'cyclic_cellular_automata': True,
+                'physarum_slime_network': True,
+                'kelvin_helmholtz_billows': True,
+                'rayleigh_taylor_plumes': True,
+                'karman_vortex_street': True,
+                'particle_lenia_life': True,
+                'boids_flocking_murmuration': True,
+                'aizawa_attractor_stream': True,
+                'leapfrog_vortex_rings': True,
+                'acoustic_cavitation_bubbles': True,
+                'ballistic_laser_shrapnel': True,
+                'marangoni_tears_flow': True,
+                'chladni_sand_aggregation': True,
                 'bypass_downscale': getattr(self, 'native_4k_cb', None).isChecked() if getattr(self, 'native_4k_cb', None) is not None else False
             }
         # Step 1: Analyze audio
@@ -13797,19 +14896,13 @@ function draw() {
 
         # Fix 3: Pre-allocate reusable images (use render_w, render_h to match internal rendering size)
         _flash_white = Image.new('RGB', (render_w, render_h), (255, 255, 255))
-        _flash_black = Image.new('RGB', (render_w, render_h), (0, 0, 0))
-        _black_img = Image.new('RGB', (render_w, render_h), (0, 0, 0))
         _post_fx_enabled = [True]  # Mutable for memory-based auto-disable
-        _grain_frame_counter = [0]  # For grain frame skipping
-        _cached_grain_img = [None]  # Cache grain between frames
-        _fx_active_on_this_beat = [True]  # State variable for beat-locked probability gating
 
         # === Post-processing pipeline using new shared PostProcessor ===
         from post_processor import PostProcessor, apply_advanced_transition
         _post_processor = PostProcessor(seed_string=audio_path, genre=resolved_genre, used_themes=used_themes)
         self._last_post_processor = _post_processor  # 暴露給批次迴圈以追蹤已使用主題
         is_hard_techno_track = any(ht in str(resolved_genre).lower() or ht in str(audio_path).lower() for ht in ("hard techno", "hard_techno", "schranz", "industrial techno"))
-        _post_fx_enabled = [True]  # Mutable for memory-based auto-disable
 
         # 動態計算記憶體安全門檻（根據本機實際實體記憶體配置，例如 32GB 設備設定 22GB 門檻，避免 16GB 過早關閉特效）
         _mem_watchdog_threshold = 20480
@@ -13992,8 +15085,6 @@ function draw() {
                 return None
 
         module_cache_mgr = ModuleFrameCacheManager()
-        from post_processor import SongProceduralFluidEngine
-        song_fluid_engine = SongProceduralFluidEngine(audio_path)
         from aura_fallback_engine import AuraFallbackEngine
         _detected_album = os.path.basename(os.path.dirname(output_file)) if output_file else "generic"
         _detected_title = os.path.splitext(os.path.basename(output_file))[0] if output_file else "Aura"
@@ -14030,7 +15121,6 @@ function draw() {
         loadedB = None
         last_valid_module_name = None
         last_valid_pil_frame = None
-        consecutive_black_frames = 0
         fallback_blend_alpha = 0.0
         module_accumulated_time = {}
         bad_modules_blacklist = {
@@ -14040,6 +15130,7 @@ function draw() {
             'SnowCloud', 'StaircaseWaterway', 'BoldBrash', 'Splashquasar', 'op_2142634'
         }
         module_anomaly_counts = {}
+        ANOMALY_QUARANTINE_THRESHOLD = 35
 
         def get_html_content(code, custom_css="", custom_html="", inline_assets=None, scaling_mode="auto", ambient_palette=None):
             return self.get_html_content(
@@ -14266,7 +15357,6 @@ function draw() {
         # Frame Loop using QTimer / Single-threaded Event Loop
         self.progress_bar.setMaximum(total_frames)
         
-        loop = QEventLoop()
         beat_energy = 0.0
 
         # === Beat-driven visual rotation system ===
@@ -15158,7 +16248,7 @@ function draw() {
 
             # 🚨 異常逃逸與黑名單懲罰機制：若某個模組累計異常超過 20 幀或連續超過 25 幀，強制列入黑名單並永久隔離逃逸
             tot_anomalies = module_anomaly_counts.get(active_vis['name'], 0)
-            should_escape = (consecutive_black_frames >= 20 or consecutive_white_frames >= 20 or consecutive_solid_frames >= 20 or tot_anomalies >= 35)
+            should_escape = (consecutive_black_frames >= 20 or consecutive_white_frames >= 20 or consecutive_solid_frames >= 20 or tot_anomalies >= ANOMALY_QUARANTINE_THRESHOLD)
             if should_escape:
                 bad_modules_blacklist.add(active_vis['name'])
                 self.log_to_console(f"🚫 [模組隔離黑名單] 模組 [{active_vis['name']}] 累計異常達 {tot_anomalies} 幀，已將其列入隔離名單，防止後續分鏡再次調用！")
@@ -15250,7 +16340,7 @@ function draw() {
                 if is_blackout_b or is_whiteout_b or is_solid_b or is_quadrant_deadlock_b:
                     module_anomaly_counts[other_vis['name']] = module_anomaly_counts.get(other_vis['name'], 0) + 1
                     tot_b_anomalies = module_anomaly_counts[other_vis['name']]
-                    if tot_b_anomalies >= 35:
+                    if tot_b_anomalies >= ANOMALY_QUARANTINE_THRESHOLD:
                         if other_vis['name'] not in bad_modules_blacklist:
                             bad_modules_blacklist.add(other_vis['name'])
                             self.log_to_console(f"🚫 [模組隔離黑名單(ViewB)] 模組 [{other_vis['name']}] 在過渡期異常達 {tot_b_anomalies} 幀，已提早列入隔離名單！")
@@ -17304,7 +18394,7 @@ class DependencyDownloaderThread(QThread):
             if "?" in filename:
                 filename = filename.split("?")[0]
             if not filename.endswith(".js"):
-                filename = f"custom_lib_{abs(hash(url))}.js"
+                filename = f"custom_lib_{hashlib.md5(url.encode('utf-8')).hexdigest()[:12]}.js"
             local_path = os.path.join(self.cache_dir, filename)
             if not os.path.exists(local_path) or os.path.getsize(local_path) < 1024:
                 js_to_download.append((url, local_path, filename))
@@ -17494,7 +18584,7 @@ class DependencyDownloaderDialog(QDialog):
             if "?" in filename:
                 filename = filename.split("?")[0]
             if not filename.endswith(".js"):
-                filename = f"custom_lib_{abs(hash(url))}.js"
+                filename = f"custom_lib_{hashlib.md5(url.encode('utf-8')).hexdigest()[:12]}.js"
             local_path = os.path.join(cache_dir, filename)
             if not os.path.exists(local_path):
                 urls_to_download.append(url)

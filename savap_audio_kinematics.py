@@ -34,12 +34,13 @@ class SpringOvershootState:
         acceleration = total_force / max(0.1, self.mass)
 
         self.velocity += acceleration * dt
+        self.velocity = max(-150.0, min(150.0, self.velocity))
         self.position += self.velocity * dt
         return self.position
 
     def trigger_impulse(self, kick_energy: float):
         """Kick 突發衝量激勵"""
-        self.velocity += kick_energy * 45.0
+        self.velocity = max(-150.0, min(150.0, self.velocity + kick_energy * 45.0))
 
 
 class SAVAPAudioKinematicsRouter:
@@ -86,7 +87,7 @@ class SAVAPAudioKinematicsRouter:
         current_orbit_angle = self.orbit_phases[asset_id]
 
         # 3. Sub-Bass 液態融化強度
-        melt_amplitude = math.pow(sub_bass, 1.4) * 1.2
+        melt_amplitude = math.pow(max(0.0, sub_bass), 1.4) * 1.2
 
         # 4. Hi-Hat 日光化閃光觸發
         solarization_flare = 1.0 if hihat > 0.75 else 0.0

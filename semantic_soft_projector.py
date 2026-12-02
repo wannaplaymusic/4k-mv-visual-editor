@@ -22,15 +22,6 @@ PSYCHOLOGICAL_NEIGHBORHOOD = {
     "existential_awe": ["sublime_catharsis", "alienation_void", "the_self"]
 }
 
-# 榮格原型的心理狀態聚合
-ARCHETYPE_MAP = {
-    "the_shadow": ["claustrophobic_dread", "alienation_void"],
-    "the_void": ["alienation_void", "nostalgic_decay"],
-    "the_self": ["sublime_catharsis", "existential_awe"],
-    "the_animus": ["hypnotic_trance", "tension_accelerator"],
-    "the_trickster": ["manic_hyperarousal", "climax_rupture"]
-}
-
 class SemanticSoftProjector:
     """
     語義軟投影器：在多重約束下保證永遠有最優候選模組可供挑選

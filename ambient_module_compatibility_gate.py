@@ -14,11 +14,21 @@ SENTINEL-CHRONOS: Ambient & Drone Module Compatibility Gate
 """
 
 import os
+import re
 import json
 import logging
 from typing import Dict, List, Any, Optional, Set, Tuple
 
 logger = logging.getLogger("VisualStudio.AmbientCompatibilityGate")
+
+AMBIENT_QUARANTINED_MODULES = {
+    "aurorashader4k", "cloud", "cloudsmaker", "darkclouds", "planetwithasteroids",
+    "errors", "testshader", "test3eurorack", "genuarysquare", "global2dillumination",
+    "absoluteinfinitemagicroom", "itcutsindeep", "thecomplexsociety", "websitedistortion",
+    "fantasma", "reflactorunitalternativeactiontrippin", "obscure", "linesss",
+    "emotionallines_newtest12", "koch3dsphericalfracal", "es6modulestest",
+    "firesparklesshader", "beanofbestfit", "futurewaveconcpet",
+}
 
 # 🌿 Ambient 專屬形態學白名單 (粒子、流體、深空大氣、禪意波動)
 AMBIENT_MORPHOLOGY_KEYWORDS = {
@@ -128,7 +138,14 @@ class AmbientModuleCompatibilityGate:
         """
         基於神經資訊熵、速度阻尼、形態學與心理學狀態對單個模組進行嚴格裁決
         """
+        clean_key = (mod_id[:-5] if mod_id.endswith(".json") else mod_id).lower()
         name_lower = mod_id.lower()
+        meta_name_lower = str(meta.get("name") or mod_id).lower()
+        if clean_key in AMBIENT_QUARANTINED_MODULES or name_lower in AMBIENT_QUARANTINED_MODULES or meta_name_lower in AMBIENT_QUARANTINED_MODULES:
+            return "RED"
+        tags = [str(t).lower() for t in meta.get("tags", [])]
+        if meta.get("quarantined") or any(t in ("unstable_blackscreen", "quarantined", "broken_shader") for t in tags):
+            return "RED"
         metaphors = meta.get("symbolic_metaphors") or []
         if not isinstance(metaphors, list):
             metaphors = []
@@ -210,9 +227,10 @@ class AmbientModuleCompatibilityGate:
 
     def get_native_ambient_roster(self, limit: int = 50) -> List[str]:
         """
-        直接獲取所有經過嚴格認證的原生綠色 Ambient 神級模組清單
+        直接獲取所有經過嚴格認證的原生綠色 Ambient 神級模組清單 (已去重去除 .json 後綴)
         """
-        return list(self.green_modules)[:limit]
+        deduped = sorted({k[:-5] if k.endswith(".json") else k for k in self.green_modules})
+        return deduped[:limit]
 
     def generate_ast_deceleration_patch(self, js_code: str) -> str:
         """
@@ -222,10 +240,9 @@ class AmbientModuleCompatibilityGate:
         patch_header = """
 // [SENTINEL-CHRONOS] Ambient Deceleration Time-Dilation Patch
 var __ambient_time_scale = 0.04;
-var __orig_frameCount = typeof frameCount !== 'undefined' ? frameCount : 0;
 """
         patched = js_code.replace("frameCount * 0.1", "frameCount * 0.005")
-        patched = patched.replace("frameCount", "(__orig_frameCount * __ambient_time_scale)")
+        patched = re.sub(r'\bframeCount\b', '(frameCount * __ambient_time_scale)', patched)
         
         return patch_header + patched
 

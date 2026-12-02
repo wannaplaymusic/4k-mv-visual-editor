@@ -34,10 +34,19 @@ def trigger_semantic_ingestion(module_keys: List[str], background: bool = True, 
         run_worker_loop(max_tasks=enqueued)
         return
 
-    # 2. 異步非阻塞分離子進程啟動
-    python_bin = sys.executable
-    daemon_script = os.path.join(WORKSPACE_DIR, "semantic_ingestion", "semantic_worker_daemon.py")
+    # 2. 異步非阻塞分離子進程啟動 (PID 單例防重保護)
+    pid_file = os.path.join(WORKSPACE_DIR, "semantic_ingestion", ".sentinel_worker.pid")
+    if os.path.exists(pid_file):
+        try:
+            with open(pid_file, "r", encoding="utf-8") as pf:
+                old_pid = int(pf.read().strip())
+            os.kill(old_pid, 0)
+            logger.info(f"ℹ️ SENTINEL Worker 已在運行中 (PID: {old_pid})，新任務已直接加入佇列。")
+            return
+        except (ValueError, ProcessLookupError, OSError):
+            pass
 
+    python_bin = sys.executable
     cmd = [python_bin, "-m", "semantic_ingestion.semantic_worker_daemon", "--process-queue"]
 
     try:
@@ -49,6 +58,11 @@ def trigger_semantic_ingestion(module_keys: List[str], background: bool = True, 
             stderr=subprocess.DEVNULL,
             start_new_session=True
         )
+        try:
+            with open(pid_file, "w", encoding="utf-8") as pf:
+                pf.write(str(proc.pid))
+        except Exception:
+            pass
         logger.info(f"🚀 SENTINEL 獨立語義解析子程序已在後台分離啟動 (PID: {proc.pid})。")
     except Exception as e:
         logger.error(f"❌ 啟動 SENTINEL 背景進程失敗: {str(e)}")

@@ -108,3 +108,33 @@ novelty = np.zeros(ssm.shape[0])
 for i in range(kernel_size, ssm.shape[0] - kernel_size):
     novelty[i] = np.sum(ssm[i-kernel_size:i, i:i+kernel_size]) - np.sum(ssm[i-kernel_size:i, i-kernel_size:i])
 ```
+
+## 6. 一歐元自適應濾波器 (One Euro Filter) 與靜音安全底限
+
+傳統固定截止頻率低通濾波器面臨「抑抖動則滯後、抗滯後則閃爍」的兩難。本專案已在 `expressive_modulator.py`（Python）與 `visual_studio_web/audio_bridge.js`（JS）實作 **One Euro Filter (Casiez et al., CHI 2012)**：
+- 調低 $f_{C_{\min}}$（如 `0.8–1.2 Hz`）：消除持續音（Drone）期間的微幅閃爍。
+- 調高 $\beta$（如 `0.05–0.14`）：大幅縮減強節拍或瞬態觸發時的視覺延遲。
+- **靜音安全底限 (Safety Floor)**：所有驅動幾何縮放或可見度的連續音訊通道應墊高最小值（建議 `0.2–0.3`，可透過 `MorphodynamicAnalyzer.apply_safety_floor()` 或 `window.getSafeAudioFloor()`），防止靜音瞬間畫面歸零消失。
+
+## 7. 形態動力學 (Morphodynamics) 與 FluCoMa 頻譜描述子
+
+針對頻譜音樂、Drone 與電聲質地，優先映射五項跨模態高一致性感知準則（**平滑度 Smoothness、連續性 Continuity、對稱性 Symmetry、數量感 Numericity、頻譜收束感 Convergence**），而非僅將振幅映射為縮放倍率：
+- **FluCoMa 精確頻譜質心與展度**：`MorphodynamicAnalyzer.compute_spectral_moments(magnitudes, freqs_hz)`，與播放倍速／取樣率呈嚴格線性比例關係。
+- **跨軟體即時遙測架構**：在外部高密度特徵場景下，可對接 Rust **Fosfora** 無頭音訊伺服器（`fosfora --signal`，86 Hz 更新率、85 項特徵，經 OSC `/fosfora/v1/` 廣播段落與 Build-up/Drop 預測）。
+
+
+## 8. 非常規心理聲學控制因子與非線性相空間分析 (`psychoacoustic_control_factors.py`)
+
+超越傳統 RMS 與三頻段，本專案提供五大類高表現力控制因子：
+1. **泛音結構與光譜形狀**：Pollard & Jansson **Tristimulus**（$T_1, T_2, T_3$，總和為 1）、Odd-to-Even 奇偶泛音能量比、Inharmonicity（非諧波性，驅動粒子鍵結斷裂）與 Spectral Kurtosis / Skewness / Crest / Flatness (dB) / StrongPeak。
+2. **Plomp-Levelt 感官粗糙度 (`compute_plomp_levelt_roughness`)**：以臨界頻寬拍頻模型 $D = \sum a \cdot (5e^{-3.51 S \Delta f} - 5e^{-5.75 S \Delta f})$ 量化聽覺張力，驅動流體湍流與 Swarmalators 相位失穩。
+3. **6D Tonnetz 與 HCDF (`TonnetzHCDFTracker`)**：將 12 半音 Chroma 投影至五度圈／小三度／大三度 6D 調性網格，計算相鄰歐氏通量 HCDF（無鼓點 Ambient 音樂中的隱形拍點與轉調支點）與 HPCP 香農熵。
+4. **Mid/Side 立體聲幾何與包絡微形態**：$Y=(L+R)/\sqrt{2}$、$X=(R-L)/\sqrt{2}$ 與相位相干性（Mid 控向心力、Side 控橫向剪應力）；`LogAttackTime` / `StrongDecay` 動態切換流體黏彈性。
+5. **Takens 相空間 RQA 與節拍同步 Foote SSM**：`TakensRQAAnalyzer` 偵測 Loop 重複度與混沌新奇度以調控 Feedback 衰減率；`compute_beat_sync_foote_novelty()` 以節拍同步矩陣在 `< 0.5 s` 內完成 120 秒樂曲結構邊界偵測。
+
+## 9. 前沿即時音源分解與延遲極性校準 (Latency Polarity)
+
+- **即時分軌與形態拆解**：語意分軌參考 HS-TasNet（23 ms / GPU Audio 6.95× RTR）、串流 HT-Demucs（~44 ms，低於 93 ms 品質陡降）或因果複數 FIR（arXiv:2609.12201，須避免區塊填充卷積在逐幀串流 ~2 s 後崩潰為靜音）；非語意拆解採用 FluCoMa `Sines + Transients + Residual` 與 RAVE / DAC RVQ 潛在層級。
+- **延遲極性補償 (`LatencySyncOffsetBuffer` / `window.setAudioSyncOffsetMs`)**：
+  - 畫面落後於有線音響（OS 混音 20–50 ms + 重度 FFT 20–85 ms）：縮減 FFT 視窗並以 One Euro Filter 取代長尾平滑。
+  - 畫面搶跑於無線／藍牙監聽（Inverted Latency Polarity）：對視覺控制匯流排施加正毫秒環形延遲緩衝。

@@ -27,7 +27,8 @@
     "needs_qc_repair": false,
     "qc_reject_reason": "",
     "used_in_videos": [
-        "Reverb District.mp4"
+        "Reverb District.mp4",
+        "Silent Observatory Dome (Variation).mp4"
     ],
-    "used_count": 1
+    "used_count": 2
 }

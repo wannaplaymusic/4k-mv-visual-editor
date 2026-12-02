@@ -26,8 +26,9 @@
     "batch_date": "2026-09-25",
     "date_added": "2026-09-25 10:41:43",
     "used_in_videos": [
-        "Deep Channel Pulse.mp4"
+        "Deep Channel Pulse.mp4",
+        "Night Drift.mp4"
     ],
-    "used_count": 1,
+    "used_count": 2,
     "is_starred": false
 }

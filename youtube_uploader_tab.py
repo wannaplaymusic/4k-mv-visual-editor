@@ -13,26 +13,25 @@ YouTube Uploader Tab (PyQt6)
 
 import os
 import sys
+import time
 import json
-import logging
-from datetime import datetime, timedelta, timezone
+import threading
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QTextEdit, QLineEdit, QComboBox, QProgressBar, QCheckBox,
-    QGroupBox, QScrollArea, QFrame, QMessageBox, QSizePolicy, QFileDialog,
+    QGroupBox, QFrame, QMessageBox, QSizePolicy, QFileDialog,
     QTableWidget, QTableWidgetItem, QHeaderView, QRadioButton, QButtonGroup,
     QDateTimeEdit, QAbstractItemView, QTabWidget
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDateTime, QUrl
-from PyQt6.QtGui import QFont, QColor, QDesktopServices
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDateTime, QUrl, QTimer
+from PyQt6.QtGui import QColor, QDesktopServices
 
 from youtube_uploader_engine import (
     YouTubeUploaderEngine,
-    CredentialPoolManager,
-    MetadataParser,
     GOOGLE_API_AVAILABLE
 )
 from youtube_logger import logger, quota_tracker
@@ -207,7 +206,7 @@ class VideoUploadWorker(QThread):
                                 )
                                 self.matrix_mgr.update_platform_status(
                                     filename, "youtube", "done",
-                                    {"id": yt_res.get("id"), "url": yt_res.get("url")}
+                                    {"id": yt_res.get("video_id") or yt_res.get("id"), "url": yt_res.get("url")}
                                 )
                                 yt_done = True
                                 self.file_finished.emit(row_idx, yt_res)
@@ -215,6 +214,13 @@ class VideoUploadWorker(QThread):
                                 break
                             except Exception as e:
                                 err_msg = str(e)
+                                if "uploadlimitexceeded" in err_msg.lower():
+                                    self.log_message.emit("    🛑 [YouTube] 頻道每日上傳部數已達 YouTube 官方上限 (uploadLimitExceeded)！")
+                                    self.log_message.emit("    ⚠️ 這是 YouTube 針對頻道帳號的 24 小時滾動上限（約 100 部/天），非 API 金鑰問題。")
+                                    self.log_message.emit("    ⏳ 預計今日傍晚 18:55 滾動釋出額度後即可繼續。任務已安全暫停。")
+                                    self.fatal_error.emit("YouTube 頻道每日上傳部數已達官方 24 小時上限 (約 100 部/天)，請等待今日傍晚 18:55 後再行續傳。")
+                                    break
+
                                 if "quota" in err_msg.lower():
                                     self.log_message.emit(f"    ⚠️ [YouTube] 當前專案配額耗盡: {err_msg}")
                                     rotated = False
@@ -223,6 +229,7 @@ class VideoUploadWorker(QThread):
                                             new_sec = self.engine.cred_manager.get_active_secret_file()
                                             sec_name = new_sec.name if new_sec else "未知憑證"
                                             self.log_message.emit(f"    🔄 [YouTube] 自動輪換至金鑰池憑證: {sec_name}，重新連接服務...")
+                                            self.log_message.emit(f"    🌐 [YouTube] 若瀏覽器開啟授權頁面，請點選允許以啟用【{sec_name}】專案配額...")
                                             try:
                                                 self.engine.connect()
                                                 time.sleep(2)
@@ -354,11 +361,31 @@ class YouTubeUploaderTab(QWidget):
 
         self._init_ui()
 
-        # Load default folder if exists
-        default_dir = "/Users/unclerm/Desktop/音樂發行/AI音樂/Techno 2026-2/Delay Trail Hypnosis"
-        if os.path.exists(default_dir):
+        # Load default folder (check persistent config, fallback to active video folder)
+        saved_dir = ""
+        config_path = os.path.join(os.getcwd(), "settings", "uploader_last_dir.txt")
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    saved_dir = f.read().strip()
+            except Exception:
+                pass
+
+        candidate_dirs = [
+            saved_dir,
+            "/Volumes/3TB-2/p5js MV/SRC 2_Short",
+            "/Users/unclerm/Desktop/音樂發行/AI音樂/Ambient-2026-2/Boreal Horizon"
+        ]
+        default_dir = None
+        for cd in candidate_dirs:
+            if cd and os.path.exists(cd) and os.path.isdir(cd):
+                default_dir = cd
+                break
+
+        if default_dir:
             self.dir_input.setText(default_dir)
             self.scan_directory()
+            QTimer.singleShot(600, self._auto_resume_setup)
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -848,6 +875,7 @@ class YouTubeUploaderTab(QWidget):
         h_prem.addWidget(self.radio_prem)
 
         self.dt_premiere = QDateTimeEdit()
+        self.dt_premiere.wheelEvent = lambda event: event.ignore()
         self.dt_premiere.setCalendarPopup(True)
         self.dt_premiere.setDisplayFormat("yyyy-MM-dd HH:mm")
         default_dt = datetime.now() + timedelta(days=1)
@@ -961,13 +989,14 @@ class YouTubeUploaderTab(QWidget):
         self.table.setHorizontalHeaderLabels([
             "選取", "檔案名稱", "大小", "YouTube 標題", "預計發布 / 首播時間", "平台狀態矩陣", "連結"
         ])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(0, 48)   # 選取
+        self.table.setColumnWidth(1, 240)  # 檔案名稱
+        self.table.setColumnWidth(2, 85)   # 大小
+        self.table.setColumnWidth(4, 160)  # 預計發布 / 首播時間
+        self.table.setColumnWidth(5, 140)  # 平台狀態矩陣
+        self.table.setColumnWidth(6, 110)  # 連結
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.cellDoubleClicked.connect(self._on_table_double_clicked)
         self.table.setStyleSheet("""
@@ -1396,10 +1425,47 @@ class YouTubeUploaderTab(QWidget):
             self.lbl_stats.setText("🎉 佇列中所有選定平台的影片皆已發布完成！")
             self.log_text.append("🎉 佇列中所有選定平台的影片皆已發布完成，無需續傳！")
 
+    def _auto_resume_setup(self):
+        """Automatically prepares the uploader for seamless batch resumption."""
+        self._select_uncompleted()
+
+        # Check if there is an existing upload history with publish_at timestamps
+        target_dir = self.dir_input.text().strip()
+        hist_file = os.path.join(target_dir, "upload_history.json")
+        if os.path.exists(hist_file):
+            try:
+                with open(hist_file, "r", encoding="utf-8") as f:
+                    hist = json.load(f)
+                if hist and self.scanned_items:
+                    # Anchor start premiere time so row 0 aligns with the original start
+                    first_uploaded_fn = self.scanned_items[0]["filename"]
+                    if first_uploaded_fn in hist:
+                        first_pub = hist[first_uploaded_fn].get("publish_at")
+                        if first_pub:
+                            # Parse UTC and convert to local (UTC+8)
+                            dt_utc = datetime.fromisoformat(first_pub.replace("Z", "+00:00"))
+                            dt_local = dt_utc + timedelta(hours=8)
+                            self.dt_premiere.setDateTime(QDateTime.fromString(dt_local.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
+                            self.radio_prem.setChecked(True)
+                            self.chk_stagger.setChecked(True)
+                            self._recalculate_schedule_table()
+                            self.log_text.append(f"⏰ [續傳排程錨定] 已自動將起始時間對齊為原批次排程：{dt_local.strftime('%Y-%m-%d %H:%M')}，接續上傳的影片時間將無縫順延！")
+            except Exception as e:
+                logger.warning(f"Failed to auto-anchor premiere time: {e}")
+
     def scan_directory(self):
         target_dir = self.dir_input.text().strip()
         if not target_dir or not os.path.isdir(target_dir):
             return
+
+        # Persist last scanned directory
+        try:
+            settings_dir = os.path.join(os.getcwd(), "settings")
+            os.makedirs(settings_dir, exist_ok=True)
+            with open(os.path.join(settings_dir, "uploader_last_dir.txt"), "w", encoding="utf-8") as f:
+                f.write(target_dir)
+        except Exception:
+            pass
 
         self.matrix_mgr = SocialMatrixManager(target_dir)
         self.log_text.append(f"🔍 掃描目錄: {target_dir}")
@@ -1413,108 +1479,112 @@ class YouTubeUploaderTab(QWidget):
         self._populate_table()
 
     def _populate_table(self):
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(self.scanned_items))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(self.scanned_items))
 
-        total_bytes = 0
-        uploaded_count = 0
+            total_bytes = 0
+            uploaded_count = 0
 
-        for r, item in enumerate(self.scanned_items):
-            total_bytes += item["size_bytes"]
-            filename = item["filename"]
-            mat_status = self.matrix_mgr.get_status(filename)
+            for r, item in enumerate(self.scanned_items):
+                total_bytes += item["size_bytes"]
+                filename = item["filename"]
+                mat_status = self.matrix_mgr.get_status(filename)
 
-            yt_info = mat_status.get("youtube", {})
-            ig_info = mat_status.get("instagram", {})
-            tt_info = mat_status.get("tiktok", {})
+                yt_info = mat_status.get("youtube", {})
+                ig_info = mat_status.get("instagram", {})
+                tt_info = mat_status.get("tiktok", {})
 
-            yt_done = item["uploaded"] or yt_info.get("status") == "done"
-            ig_done = ig_info.get("status") == "done"
-            tt_done = tt_info.get("status") == "done"
+                yt_done = item["uploaded"] or yt_info.get("status") == "done"
+                ig_done = ig_info.get("status") == "done"
+                tt_done = tt_info.get("status") == "done"
 
-            yt_failed = yt_info.get("status") == "failed"
-            ig_failed = ig_info.get("status") == "failed"
-            tt_failed = tt_info.get("status") == "failed"
+                yt_failed = yt_info.get("status") == "failed"
+                ig_failed = ig_info.get("status") == "failed"
+                tt_failed = tt_info.get("status") == "failed"
 
-            if yt_done:
-                uploaded_count += 1
+                if yt_done:
+                    uploaded_count += 1
 
-            # 0: Checkbox
-            chk_item = QTableWidgetItem()
-            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk_item.setCheckState(Qt.CheckState.Unchecked if (yt_done and ig_done and tt_done) else Qt.CheckState.Checked)
-            self.table.setItem(r, 0, chk_item)
+                # 0: Checkbox
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                chk_item.setCheckState(Qt.CheckState.Unchecked if (yt_done and ig_done and tt_done) else Qt.CheckState.Checked)
+                self.table.setItem(r, 0, chk_item)
 
-            # 1: Filename
-            f_item = QTableWidgetItem(filename)
-            f_item.setToolTip(item["path"])
-            self.table.setItem(r, 1, f_item)
+                # 1: Filename
+                f_item = QTableWidgetItem(filename)
+                f_item.setToolTip(item["path"])
+                self.table.setItem(r, 1, f_item)
 
-            # 2: Size
-            s_item = QTableWidgetItem(item["size_str"])
-            s_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(r, 2, s_item)
+                # 2: Size
+                s_item = QTableWidgetItem(item["size_str"])
+                s_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(r, 2, s_item)
 
-            # 3: Title
-            title_text = item["title"]
-            raw_title = item.get("raw_title", title_text)
-            title_len = len(title_text)
-            t_item = QTableWidgetItem(title_text)
-            if raw_title != title_text:
-                t_item.setToolTip(f"✂️ 標題已智慧精簡（優先移除末尾最不重要的 hashtag 標籤）：\n原標題 ({len(raw_title)}字): {raw_title}\n精簡後 ({title_len}/100字): {title_text}")
-                t_item.setForeground(QColor("#5af78e"))
-            elif title_len > 100:
-                t_item.setToolTip(f"⚠️ 標題字數 {title_len}/100 超出上限！")
-                t_item.setForeground(QColor("#ff5e78"))
-            else:
-                t_item.setToolTip(f"標題字數: {title_len}/100 (符合 YouTube 規定)")
-            self.table.setItem(r, 3, t_item)
+                # 3: Title
+                title_text = item["title"]
+                raw_title = item.get("raw_title", title_text)
+                title_len = len(title_text)
+                t_item = QTableWidgetItem(title_text)
+                if raw_title != title_text:
+                    t_item.setToolTip(f"✂️ 標題已智慧精簡（優先移除末尾最不重要的 hashtag 標籤）：\n原標題 ({len(raw_title)}字): {raw_title}\n精簡後 ({title_len}/100字): {title_text}")
+                    t_item.setForeground(QColor("#5af78e"))
+                elif title_len > 100:
+                    t_item.setToolTip(f"⚠️ 標題字數 {title_len}/100 超出上限！")
+                    t_item.setForeground(QColor("#ff5e78"))
+                else:
+                    t_item.setToolTip(f"標題字數: {title_len}/100 (符合 YouTube 規定)")
+                self.table.setItem(r, 3, t_item)
 
-            # 4: Premiere / Release Time (will be computed)
-            self.table.setItem(r, 4, QTableWidgetItem("-"))
+                # 4: Premiere / Release Time (will be computed)
+                self.table.setItem(r, 4, QTableWidgetItem("-"))
 
-            # 5: Multi-Platform Status Matrix Badge
-            st_yt = "🔴✅" if yt_done else ("🔴❌" if yt_failed else "🔴⏳")
-            st_ig = "📸✅" if ig_done else ("📸❌" if ig_failed else "📸⏳")
-            st_tt = "🎵✅" if tt_done else ("🎵❌" if tt_failed else "🎵⏳")
-            status_str = f"{st_yt}   {st_ig}   {st_tt}"
-            status_item = QTableWidgetItem(status_str)
-            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                # 5: Multi-Platform Status Matrix Badge
+                st_yt = "🔴✅" if yt_done else ("🔴❌" if yt_failed else "🔴⏳")
+                st_ig = "📸✅" if ig_done else ("📸❌" if ig_failed else "📸⏳")
+                st_tt = "🎵✅" if tt_done else ("🎵❌" if tt_failed else "🎵⏳")
+                status_str = f"{st_yt}   {st_ig}   {st_tt}"
+                status_item = QTableWidgetItem(status_str)
+                status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            tips = []
-            if yt_failed and yt_info.get("error"):
-                tips.append(f"YouTube 失敗原因: {yt_info.get('error')}")
-            if ig_failed and ig_info.get("error"):
-                tips.append(f"Instagram 失敗原因: {ig_info.get('error')}")
-            if tt_failed and tt_info.get("error"):
-                tips.append(f"TikTok 失敗原因: {tt_info.get('error')}")
-            if tips:
-                tips.append("💡 點擊下方『⚡ 僅選取未完成/失敗 (續傳)』可立即自動排程續傳！")
-                status_item.setToolTip("\n\n".join(tips))
+                tips = []
+                if yt_failed and yt_info.get("error"):
+                    tips.append(f"YouTube 失敗原因: {yt_info.get('error')}")
+                if ig_failed and ig_info.get("error"):
+                    tips.append(f"Instagram 失敗原因: {ig_info.get('error')}")
+                if tt_failed and tt_info.get("error"):
+                    tips.append(f"TikTok 失敗原因: {tt_info.get('error')}")
+                if tips:
+                    tips.append("💡 點擊下方『⚡ 僅選取未完成/失敗 (續傳)』可立即自動排程續傳！")
+                    status_item.setToolTip("\n\n".join(tips))
 
-            if yt_done and ig_done and tt_done:
-                status_item.setForeground(QColor("#34d399"))
-            elif yt_failed or ig_failed or tt_failed:
-                status_item.setForeground(QColor("#f87171"))
-            elif yt_done:
-                status_item.setForeground(QColor("#38bdf8"))
-            else:
-                status_item.setForeground(QColor("#94a3b8"))
-            self.table.setItem(r, 5, status_item)
+                if yt_done and ig_done and tt_done:
+                    status_item.setForeground(QColor("#34d399"))
+                elif yt_failed or ig_failed or tt_failed:
+                    status_item.setForeground(QColor("#f87171"))
+                elif yt_done:
+                    status_item.setForeground(QColor("#38bdf8"))
+                else:
+                    status_item.setForeground(QColor("#94a3b8"))
+                self.table.setItem(r, 5, status_item)
 
-            # 6: Link
-            link_item = QTableWidgetItem()
-            if item.get("youtube_url"):
-                link_item.setText("觀看 / ⚙️片尾")
-                link_item.setForeground(QColor("#38bdf8"))
-                link_item.setToolTip(f"雙擊開啟 YouTube Studio 片尾畫面設定頁\n{item.get('youtube_url')}")
-            else:
-                link_item.setText("-")
-                link_item.setForeground(QColor("#64748b"))
-            link_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(r, 6, link_item)
+                # 6: Link
+                link_item = QTableWidgetItem()
+                if item.get("youtube_url"):
+                    link_item.setText("觀看 / ⚙️片尾")
+                    link_item.setForeground(QColor("#38bdf8"))
+                    link_item.setToolTip(f"雙擊開啟 YouTube Studio 片尾畫面設定頁\n{item.get('youtube_url')}")
+                else:
+                    link_item.setText("-")
+                    link_item.setForeground(QColor("#64748b"))
+                link_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(r, 6, link_item)
 
-        self._recalculate_schedule_table()
+            self._recalculate_schedule_table()
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         total_gb = total_bytes / (1024 ** 3)
         self.lbl_stats.setText(
@@ -1524,27 +1594,31 @@ class YouTubeUploaderTab(QWidget):
 
     def _recalculate_schedule_table(self):
         """Updates the '預計發布 / 首播時間' column in the table."""
-        is_premiere = self.radio_prem.isChecked()
-        start_qdt = self.dt_premiere.dateTime()
-        start_dt = start_qdt.toPyDateTime()
+        self.table.setUpdatesEnabled(False)
+        try:
+            is_premiere = self.radio_prem.isChecked()
+            start_qdt = self.dt_premiere.dateTime()
+            start_dt = start_qdt.toPyDateTime()
 
-        stagger_enabled = self.chk_stagger.isChecked()
-        interval_secs = self.combo_stagger.currentData() or 86400
+            stagger_enabled = self.chk_stagger.isChecked()
+            interval_secs = self.combo_stagger.currentData() or 86400
 
-        for r in range(self.table.rowCount()):
-            time_item = self.table.item(r, 4)
-            if not time_item:
-                continue
+            for r in range(self.table.rowCount()):
+                time_item = self.table.item(r, 4)
+                if not time_item:
+                    continue
 
-            if not is_premiere:
-                time_item.setText("立即發布")
-                time_item.setForeground(QColor("#a8b2d1"))
-            else:
-                offset_secs = interval_secs * r if stagger_enabled else 0
-                target_dt = start_dt + timedelta(seconds=offset_secs)
-                time_str = target_dt.strftime("%Y-%m-%d %H:%M")
-                time_item.setText(f"⏰ {time_str}")
-                time_item.setForeground(QColor("#00d2ff"))
+                if not is_premiere:
+                    time_item.setText("立即發布")
+                    time_item.setForeground(QColor("#a8b2d1"))
+                else:
+                    offset_secs = interval_secs * r if stagger_enabled else 0
+                    target_dt = start_dt + timedelta(seconds=offset_secs)
+                    time_str = target_dt.strftime("%Y-%m-%d %H:%M")
+                    time_item.setText(f"⏰ {time_str}")
+                    time_item.setForeground(QColor("#00d2ff"))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _on_table_double_clicked(self, row: int, col: int):
         if row < len(self.scanned_items):
@@ -1563,30 +1637,33 @@ class YouTubeUploaderTab(QWidget):
         self.btn_check_channel.setText("連線中...")
         self.log_text.append("🔍 正在查詢當前授權的 YouTube 頻道...")
 
+        def _on_done(info, err):
+            self.btn_check_channel.setEnabled(True)
+            self.btn_check_channel.setText("🔍 檢查頻道")
+
+            if err or info.get("error") or not info.get("title") or info.get("title") == "未知頻道":
+                self.lbl_channel.setText("📺 尚未授權或授權過期")
+                self.lbl_channel.setStyleSheet("font-size: 13px; font-weight: bold; color: #ff5e78; background: #0f141d; padding: 4px 10px; border-radius: 4px; border: 1px solid #1a2634;")
+                self.log_text.append(f"⚠️ 尚未連線或憑證需授權: {err or info.get('error') or '請點擊發布進行登入'}")
+                return
+
+            display_name = info['title']
+            if info.get('custom_url'):
+                display_name += f" ({info['custom_url']})"
+
+            self.lbl_channel.setText(f"📺 頻道: 【 {display_name} 】")
+            self.lbl_channel.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ecca3; background: #0f141d; padding: 4px 10px; border-radius: 4px; border: 1px solid #1a2634;")
+            self.log_text.append(f"✅ 當前登入頻道: {info['title']} (ID: {info['id']})")
+
         def _worker():
             try:
                 info = self.engine.get_channel_info()
-                return info, None
+                err = None
             except Exception as e:
-                return {}, str(e)
+                info, err = {}, str(e)
+            QTimer.singleShot(0, self, lambda: _on_done(info, err))
 
-        info, err = _worker()
-        self.btn_check_channel.setEnabled(True)
-        self.btn_check_channel.setText("🔍 檢查頻道")
-
-        if err or not info.get("title") or info.get("title") == "未知頻道":
-            self.lbl_channel.setText("📺 尚未授權或授權過期")
-            self.lbl_channel.setStyleSheet("font-size: 13px; font-weight: bold; color: #ff5e78; background: #0f141d; padding: 4px 10px; border-radius: 4px; border: 1px solid #1a2634;")
-            self.log_text.append(f"⚠️ 尚未連線或憑證需授權: {err or '請點擊發布進行登入'}")
-            return
-
-        display_name = info['title']
-        if info.get('custom_url'):
-            display_name += f" ({info['custom_url']})"
-
-        self.lbl_channel.setText(f"📺 頻道: 【 {display_name} 】")
-        self.lbl_channel.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ecca3; background: #0f141d; padding: 4px 10px; border-radius: 4px; border: 1px solid #1a2634;")
-        self.log_text.append(f"✅ 當前登入頻道: {info['title']} (ID: {info['id']})")
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _switch_channel(self):
         """Clears local OAuth token and prompts user to re-select channel."""
@@ -1648,29 +1725,31 @@ class YouTubeUploaderTab(QWidget):
         self.btn_refresh_pl.setText("連線中...")
         self.log_text.append("🔄 正在向 YouTube API 獲取頻道的播放清單...")
 
+        def _on_done(playlists, err):
+            self.btn_refresh_pl.setEnabled(True)
+            self.btn_refresh_pl.setText("🔄 載入清單")
+
+            if err:
+                self.log_text.append(f"❌ 取得播放清單失敗: {err}")
+                QMessageBox.warning(self, "API 錯誤", f"無法讀取播放清單:\n{err}\n\n請確認 credentials 設定與登入權限。")
+                return
+
+            self.combo_playlists.clear()
+            for pl in playlists:
+                self.combo_playlists.addItem(f"{pl['title']} ({pl['item_count']} 部)", pl["id"])
+
+            self.radio_pl_exist.setChecked(True)
+            self.log_text.append(f"✅ 成功載入 {len(playlists)} 個播放清單！")
+
         def _worker():
             try:
                 playlists = self.engine.list_playlists()
-                return playlists, None
+                err = None
             except Exception as e:
-                return [], str(e)
+                playlists, err = [], str(e)
+            QTimer.singleShot(0, self, lambda: _on_done(playlists, err))
 
-        # In a real app we can use a small QThread or direct call
-        playlists, err = _worker()
-        self.btn_refresh_pl.setEnabled(True)
-        self.btn_refresh_pl.setText("🔄 載入清單")
-
-        if err:
-            self.log_text.append(f"❌ 取得播放清單失敗: {err}")
-            QMessageBox.warning(self, "API 錯誤", f"無法讀取播放清單:\n{err}\n\n請確認 credentials 設定與登入權限。")
-            return
-
-        self.combo_playlists.clear()
-        for pl in playlists:
-            self.combo_playlists.addItem(f"{pl['title']} ({pl['item_count']} 部)", pl["id"])
-
-        self.radio_pl_exist.setChecked(True)
-        self.log_text.append(f"✅ 成功載入 {len(playlists)} 個播放清單！")
+        threading.Thread(target=_worker, daemon=True).start()
 
     # --------------------------------------------------------------------------
     # Upload Control

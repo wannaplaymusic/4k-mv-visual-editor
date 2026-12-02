@@ -538,7 +538,7 @@ Follow these strict rules:
         }
 
     def _build_prompt(self, user_prompt: str, math_model: str, style_hints: list, song_telemetry: dict = None) -> str:
-        prompt_parts = [self.SYSTEM_PROMPT]
+        prompt_parts = []
         
         if math_model and math_model in self.MATH_MODELS:
             m = self.MATH_MODELS[math_model]
@@ -621,80 +621,6 @@ Return ONLY the modified p5.js code, no markdown fences, no explanations."""
             logger.error(f"Failed to refine code: {e}")
         
         return current_code
-
-    def cross_breed_modules(self, code_a: str, name_a: str, code_b: str, name_b: str, user_directive: str = None) -> dict:
-        """ 視覺基因雜交：提取母體 A 的幾何/動力邏輯與母體 B 的音畫/色彩特徵，融合生成子模組 """
-        prompt = f"""You are a computational genetics artist and p5.js master.
-Perform a Genetic Cross-Breeding (Hybridization) of two p5.js visual modules:
-
---- PARENT A ({name_a}) ---
-```javascript
-{code_a[:2500]}
-```
-
---- PARENT B ({name_b}) ---
-```javascript
-{code_b[:2500]}
-```
-
-INSTRUCTIONS FOR HYBRIDIZATION:
-1. Extract Parent A's primary geometric structures, particle physics, or mathematical attractors.
-2. Combine them with Parent B's audio-reactivity dynamics, color palette, or motion curves.
-3. Produce a BRAND NEW, 100% functional p5.js script combining both genetic traits.
-{f"User Directive: {user_directive}" if user_directive else ""}
-
-Rules:
-- Must use `createCanvas(windowWidth, windowHeight)`
-- Must use `audioEnergy` object for audio reactivity
-- NO DOM manipulation, NO external libraries
-- Return ONLY the pure JavaScript code, no markdown fences."""
-
-        child_name = f"hybrid_{name_a[:6]}_{name_b[:6]}_{int(time.time()) % 10000}"
-        active_provider = self.get_active_provider()
-        
-        try:
-            result_text = self.call_llm(prompt=prompt, system_prompt="You are a computational genetics artist and p5.js master.", timeout=120)
-            code = self._extract_code(result_text)
-            if code.strip():
-                tags = self.suggest_director_tags(code)
-                fp = self._generate_fingerprint(code)
-                return {
-                    "code": code,
-                    "suggested_name": child_name,
-                    "suggested_tags": tags,
-                    "visual_dna": {
-                        "geometry": { "type": "hybrid", "topology": f"{name_a} + {name_b}" },
-                        "audio_binding": {
-                            "sub_bass": { "target": "scale_expansion", "curve": "exponential" },
-                            "bass": { "target": "particle_burst", "curve": "sigmoid" },
-                            "mid": { "target": "color_drift", "curve": "linear" }
-                        }
-                    },
-                    "provenance": {
-                        "origin": "ai_incubator",
-                        "generation_method": f"cross_breeding ({active_provider})",
-                        "provider": active_provider,
-                        "parent_modules": [name_a, name_b],
-                        "user_directive": user_directive,
-                        "fingerprint_hash": fp
-                    }
-                }
-        except Exception as e:
-            logger.error(f"Failed to cross-breed modules via {active_provider}: {e}")
-            
-        fallback = self.get_fallback_code()
-        return {
-            "code": fallback,
-            "suggested_name": child_name,
-            "suggested_tags": {"section_fitness": {"chorus": 0.9}, "energy_level": 0.8, "style_tags": ["hybrid", "fallback"]},
-            "visual_dna": {"geometry": {"type": "hybrid", "topology": "Fallback Hybrid"}},
-            "provenance": {
-                "origin": "ai_incubator",
-                "generation_method": "cross_breeding_fallback",
-                "parent_modules": [name_a, name_b],
-                "fingerprint_hash": self._generate_fingerprint(fallback)
-            }
-        }
 
     def mutate_visual_styles(self, base_code: str) -> list:
         """ 一鍵產生 4 種視覺變異風格 (Cyberpunk, Minimalist, Fluid, Glitch) """

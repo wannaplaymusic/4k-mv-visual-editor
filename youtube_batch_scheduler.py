@@ -14,24 +14,22 @@ YouTube Batch Schedule Manager (PyQt6)
 - Safe batch update execution with quota tracking and multi-credential rotation
 """
 
-import os
 import sys
-import re
-from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Dict, Any, Tuple
+from datetime import datetime, timedelta
+from typing import Optional, List, Dict, Any
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
-    QTextEdit, QLineEdit, QComboBox, QProgressBar, QCheckBox,
-    QGroupBox, QScrollArea, QFrame, QMessageBox, QSizePolicy, QFileDialog,
-    QTableWidget, QTableWidgetItem, QHeaderView, QRadioButton, QButtonGroup,
-    QDateTimeEdit, QAbstractItemView, QSpinBox, QSplitter, QTabBar
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
+    QTextEdit, QComboBox, QProgressBar, QCheckBox,
+    QGroupBox, QFrame, QMessageBox,
+    QTableWidget, QTableWidgetItem, QHeaderView, QRadioButton,
+    QDateTimeEdit, QAbstractItemView, QSpinBox, QTabBar
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDateTime, QUrl
-from PyQt6.QtGui import QFont, QColor, QDesktopServices
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDateTime
+from PyQt6.QtGui import QColor
 
 from youtube_uploader_engine import YouTubeUploaderEngine, GOOGLE_API_AVAILABLE
-from youtube_logger import logger, quota_tracker
+from youtube_logger import logger
 
 
 class FetchVideosWorker(QThread):
@@ -381,6 +379,7 @@ class YouTubeBatchSchedulerWidget(QWidget):
 
         w_stagger_layout.addWidget(QLabel("起始時間:"))
         self.dt_start = QDateTimeEdit()
+        self.dt_start.wheelEvent = lambda e: e.ignore()
         self.dt_start.setCalendarPopup(True)
         self.dt_start.setDisplayFormat("yyyy-MM-dd HH:mm")
         def_start = datetime.now() + timedelta(days=1)
@@ -406,6 +405,7 @@ class YouTubeBatchSchedulerWidget(QWidget):
 
         # Custom interval widgets
         self.spin_custom_interval = QSpinBox()
+        self.spin_custom_interval.wheelEvent = lambda e: e.ignore()
         self.spin_custom_interval.setRange(1, 1000)
         self.spin_custom_interval.setValue(24)
         self.spin_custom_interval.setVisible(False)
@@ -446,6 +446,7 @@ class YouTubeBatchSchedulerWidget(QWidget):
 
         w_shift_layout.addWidget(QLabel("幅度:"))
         self.spin_shift_value = QSpinBox()
+        self.spin_shift_value.wheelEvent = lambda e: e.ignore()
         self.spin_shift_value.setRange(1, 365)
         self.spin_shift_value.setValue(1)
         w_shift_layout.addWidget(self.spin_shift_value)
@@ -480,6 +481,7 @@ class YouTubeBatchSchedulerWidget(QWidget):
 
         w_uni_layout.addWidget(QLabel("統一發布時間:"))
         self.dt_unified = QDateTimeEdit()
+        self.dt_unified.wheelEvent = lambda e: e.ignore()
         self.dt_unified.setCalendarPopup(True)
         self.dt_unified.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.dt_unified.setDateTime(self.dt_start.dateTime())
@@ -609,15 +611,16 @@ class YouTubeBatchSchedulerWidget(QWidget):
             "新排程發布時間 (可個別微調)", "變更預覽", "執行結果"
         ])
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(8, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(0, 48)   # 選取
+        self.table.setColumnWidth(1, 140)  # 類型
+        self.table.setColumnWidth(2, 115)  # 影片 ID
+        self.table.setColumnWidth(4, 90)   # 當前狀態
+        self.table.setColumnWidth(5, 140)  # 原排程發布時間
+        self.table.setColumnWidth(6, 175)  # 新排程發布時間 (可個別微調)
+        self.table.setColumnWidth(7, 150)  # 變更預覽
+        self.table.setColumnWidth(8, 120)  # 執行結果
 
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -926,132 +929,137 @@ class YouTubeBatchSchedulerWidget(QWidget):
 
     def _populate_table(self):
         visible_items = self._get_visible_items()
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(visible_items))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(visible_items))
 
-        for row, item in enumerate(visible_items):
-            v_id = item.get("id", "")
-            orig_dt: Optional[datetime] = item.get("original_dt")
-            is_short = item.get("is_short", False)
-            dur_str = item.get("duration_str", "")
+            for row, item in enumerate(visible_items):
+                v_id = item.get("id", "")
+                orig_dt: Optional[datetime] = item.get("original_dt")
+                is_short = item.get("is_short", False)
+                dur_str = item.get("duration_str", "")
 
-            # Col 0: Checkbox
-            chk = QCheckBox()
-            chk.setChecked(item.get("checked", True))
-            chk.setStyleSheet("margin-left: 8px;")
-            # Store item reference in checkbox property
-            chk.setProperty("video_id", v_id)
-            chk.stateChanged.connect(lambda state, it=item: self._on_checkbox_state_changed(it, state))
-            self.table.setCellWidget(row, 0, chk)
+                # Col 0: Checkbox
+                chk = QCheckBox()
+                chk.setChecked(item.get("checked", True))
+                chk.setStyleSheet("margin-left: 8px;")
+                # Store item reference in checkbox property
+                chk.setProperty("video_id", v_id)
+                chk.stateChanged.connect(lambda state, it=item: self._on_checkbox_state_changed(it, state))
+                self.table.setCellWidget(row, 0, chk)
 
-            # Col 1: Type Badge (Shorts vs Long-form)
-            if is_short:
-                badge_text = f"📱 Shorts ({dur_str})"
-                badge_color = "#00d2ff"
-                badge_bg = "#0f2b3c"
-            else:
-                badge_text = f"🎥 長片 ({dur_str})"
-                badge_color = "#4ecca3"
-                badge_bg = "#0d2b23"
+                # Col 1: Type Badge (Shorts vs Long-form)
+                if is_short:
+                    badge_text = f"📱 Shorts ({dur_str})"
+                    badge_color = "#00d2ff"
+                    badge_bg = "#0f2b3c"
+                else:
+                    badge_text = f"🎥 長片 ({dur_str})"
+                    badge_color = "#4ecca3"
+                    badge_bg = "#0d2b23"
 
-            lbl_badge = QLabel(badge_text)
-            lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl_badge.setStyleSheet(f"""
-                QLabel {{
-                    color: {badge_color};
-                    background: {badge_bg};
-                    font-weight: bold;
-                    font-size: 11px;
-                    border-radius: 4px;
-                    padding: 2px 8px;
-                    border: 1px solid {badge_color};
-                }}
-            """)
-            self.table.setCellWidget(row, 1, lbl_badge)
+                lbl_badge = QLabel(badge_text)
+                lbl_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                lbl_badge.setStyleSheet(f"""
+                    QLabel {{
+                        color: {badge_color};
+                        background: {badge_bg};
+                        font-weight: bold;
+                        font-size: 11px;
+                        border-radius: 4px;
+                        padding: 2px 8px;
+                        border: 1px solid {badge_color};
+                    }}
+                """)
+                self.table.setCellWidget(row, 1, lbl_badge)
 
-            # Col 2: Video ID
-            item_id = QTableWidgetItem(v_id)
-            item_id.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            item_id.setForeground(QColor("#718096"))
-            self.table.setItem(row, 2, item_id)
+                # Col 2: Video ID
+                item_id = QTableWidgetItem(v_id)
+                item_id.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item_id.setForeground(QColor("#718096"))
+                self.table.setItem(row, 2, item_id)
 
-            # Col 3: Title
-            title = item.get("title", "")
-            item_title = QTableWidgetItem(title)
-            item_title.setToolTip(f"{title}\n\n長度: {dur_str} | 點擊可在瀏覽器開啟: https://youtu.be/{v_id}")
-            self.table.setItem(row, 3, item_title)
+                # Col 3: Title
+                title = item.get("title", "")
+                item_title = QTableWidgetItem(title)
+                item_title.setToolTip(f"{title}\n\n長度: {dur_str} | 點擊可在瀏覽器開啟: https://youtu.be/{v_id}")
+                self.table.setItem(row, 3, item_title)
 
-            # Col 4: Current Privacy Status Badge
-            priv = item.get("privacy_status", "")
-            has_sched = bool(orig_dt)
-            if has_sched:
-                status_badge = "⏰ 已排程"
-                stat_color = "#00d2ff"
-            elif priv == "private":
-                status_badge = "🔒 私人"
-                stat_color = "#ffd369"
-            elif priv == "unlisted":
-                status_badge = "🔗 不公開"
-                stat_color = "#a0aec0"
-            elif priv == "public":
-                status_badge = "🌐 公開"
-                stat_color = "#4ecca3"
-            else:
-                status_badge = priv
-                stat_color = "#ffffff"
+                # Col 4: Current Privacy Status Badge
+                priv = item.get("privacy_status", "")
+                has_sched = bool(orig_dt)
+                if has_sched:
+                    status_badge = "⏰ 已排程"
+                    stat_color = "#00d2ff"
+                elif priv == "private":
+                    status_badge = "🔒 私人"
+                    stat_color = "#ffd369"
+                elif priv == "unlisted":
+                    status_badge = "🔗 不公開"
+                    stat_color = "#a0aec0"
+                elif priv == "public":
+                    status_badge = "🌐 公開"
+                    stat_color = "#4ecca3"
+                else:
+                    status_badge = priv
+                    stat_color = "#ffffff"
 
-            item_status = QTableWidgetItem(status_badge)
-            item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item_status.setForeground(QColor(stat_color))
-            item_status.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(row, 4, item_status)
+                item_status = QTableWidgetItem(status_badge)
+                item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item_status.setForeground(QColor(stat_color))
+                item_status.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.table.setItem(row, 4, item_status)
 
-            # Col 5: Original Schedule
-            orig_text = orig_dt.strftime("%Y-%m-%d %H:%M") if orig_dt else "— (未排程)"
-            item_orig = QTableWidgetItem(orig_text)
-            item_orig.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item_orig.setForeground(QColor("#cbd5e1" if orig_dt else "#64748b"))
-            item_orig.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(row, 5, item_orig)
+                # Col 5: Original Schedule
+                orig_text = orig_dt.strftime("%Y-%m-%d %H:%M") if orig_dt else "— (未排程)"
+                item_orig = QTableWidgetItem(orig_text)
+                item_orig.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item_orig.setForeground(QColor("#cbd5e1" if orig_dt else "#64748b"))
+                item_orig.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.table.setItem(row, 5, item_orig)
 
-            # Col 6: Embedded QDateTimeEdit for manual micro-adjustment
-            dt_edit = QDateTimeEdit()
-            dt_edit.setCalendarPopup(True)
-            dt_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
-            dt_edit.setStyleSheet("""
-                QDateTimeEdit {
-                    background: #1e293b;
-                    color: #ffffff;
-                    border: 1px solid #475569;
-                    border-radius: 4px;
-                    padding: 2px 6px;
-                    font-size: 12px;
-                }
-            """)
-            display_dt = item["new_dt"] if item["new_dt"] else (orig_dt or (datetime.now() + timedelta(days=1)))
-            dt_edit.setDateTime(QDateTime.fromString(display_dt.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
-            dt_edit.dateTimeChanged.connect(lambda qdt, it=item, r=row: self._on_cell_datetime_changed(it, r, qdt))
-            self.table.setCellWidget(row, 6, dt_edit)
+                # Col 6: Embedded QDateTimeEdit for manual micro-adjustment
+                dt_edit = QDateTimeEdit()
+                dt_edit.wheelEvent = lambda event: event.ignore()  # Prevent scroll stealing & freeze
+                dt_edit.setCalendarPopup(True)
+                dt_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+                dt_edit.setStyleSheet("""
+                    QDateTimeEdit {
+                        background: #1e293b;
+                        color: #ffffff;
+                        border: 1px solid #475569;
+                        border-radius: 4px;
+                        padding: 2px 6px;
+                        font-size: 12px;
+                    }
+                """)
+                display_dt = item["new_dt"] if item["new_dt"] else (orig_dt or (datetime.now() + timedelta(days=1)))
+                dt_edit.setDateTime(QDateTime.fromString(display_dt.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
+                dt_edit.dateTimeChanged.connect(lambda qdt, it=item, r=row: self._on_cell_datetime_changed(it, r, qdt))
+                self.table.setCellWidget(row, 6, dt_edit)
 
-            # Col 7: Diff Preview
-            item_diff = QTableWidgetItem("維持原樣")
-            item_diff.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item_diff.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(row, 7, item_diff)
+                # Col 7: Diff Preview
+                item_diff = QTableWidgetItem("維持原樣")
+                item_diff.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item_diff.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.table.setItem(row, 7, item_diff)
 
-            # Col 8: Execution Result
-            item_res = QTableWidgetItem(item.get("result_text", "⏳ 待修改"))
-            item_res.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            res_txt = item.get("result_text", "")
-            if "✅" in res_txt: item_res.setForeground(QColor("#4ecca3"))
-            elif "❌" in res_txt: item_res.setForeground(QColor("#e94560"))
-            else: item_res.setForeground(QColor("#94a3b8"))
-            item_res.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(row, 8, item_res)
+                # Col 8: Execution Result
+                item_res = QTableWidgetItem(item.get("result_text", "⏳ 待修改"))
+                item_res.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                res_txt = item.get("result_text", "")
+                if "✅" in res_txt: item_res.setForeground(QColor("#4ecca3"))
+                elif "❌" in res_txt: item_res.setForeground(QColor("#e94560"))
+                else: item_res.setForeground(QColor("#94a3b8"))
+                item_res.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.table.setItem(row, 8, item_res)
 
-            self._update_row_diff_preview(row, item)
+                self._update_row_diff_preview(row, item)
 
-        self._update_table_summary()
+            self._update_table_summary()
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _on_checkbox_state_changed(self, item: dict, state: int):
         item["checked"] = (state == Qt.CheckState.Checked.value or state == 2)
@@ -1142,22 +1150,26 @@ class YouTubeBatchSchedulerWidget(QWidget):
         visible_items = self._get_visible_items()
         applied_count = 0
 
-        for row, item in enumerate(visible_items):
-            if item.get("checked", True):
-                new_dt = current_dt + timedelta(seconds=interval_secs * applied_count)
-                item["new_dt"] = new_dt
-                item["is_modified"] = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, item in enumerate(visible_items):
+                if item.get("checked", True):
+                    new_dt = current_dt + timedelta(seconds=interval_secs * applied_count)
+                    item["new_dt"] = new_dt
+                    item["is_modified"] = True
 
-                dt_edit = self.table.cellWidget(row, 6)
-                if isinstance(dt_edit, QDateTimeEdit):
-                    dt_edit.blockSignals(True)
-                    dt_edit.setDateTime(QDateTime.fromString(new_dt.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
-                    dt_edit.blockSignals(False)
+                    dt_edit = self.table.cellWidget(row, 6)
+                    if isinstance(dt_edit, QDateTimeEdit):
+                        dt_edit.blockSignals(True)
+                        dt_edit.setDateTime(QDateTime.fromString(new_dt.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
+                        dt_edit.blockSignals(False)
 
-                self._update_row_diff_preview(row, item)
-                applied_count += 1
+                    self._update_row_diff_preview(row, item)
+                    applied_count += 1
 
-        self._update_table_summary()
+            self._update_table_summary()
+        finally:
+            self.table.setUpdatesEnabled(True)
         cat_name = "一般長片" if self.current_category == "regular" else ("Shorts 短影音" if self.current_category == "shorts" else "影片")
         hours = interval_secs / 3600.0
         self._log(f"⚡ 已將等距排程 (間隔 {hours:.1f} 小時) 套用至 {applied_count} 部勾選之【{cat_name}】。")
@@ -1172,23 +1184,27 @@ class YouTubeBatchSchedulerWidget(QWidget):
         visible_items = self._get_visible_items()
         applied_count = 0
 
-        for row, item in enumerate(visible_items):
-            if item.get("checked", True):
-                base_dt = item.get("new_dt") or item.get("original_dt") or (datetime.now() + timedelta(days=1))
-                new_dt = base_dt + timedelta(seconds=total_shift_secs)
-                item["new_dt"] = new_dt
-                item["is_modified"] = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, item in enumerate(visible_items):
+                if item.get("checked", True):
+                    base_dt = item.get("new_dt") or item.get("original_dt") or (datetime.now() + timedelta(days=1))
+                    new_dt = base_dt + timedelta(seconds=total_shift_secs)
+                    item["new_dt"] = new_dt
+                    item["is_modified"] = True
 
-                dt_edit = self.table.cellWidget(row, 6)
-                if isinstance(dt_edit, QDateTimeEdit):
-                    dt_edit.blockSignals(True)
-                    dt_edit.setDateTime(QDateTime.fromString(new_dt.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
-                    dt_edit.blockSignals(False)
+                    dt_edit = self.table.cellWidget(row, 6)
+                    if isinstance(dt_edit, QDateTimeEdit):
+                        dt_edit.blockSignals(True)
+                        dt_edit.setDateTime(QDateTime.fromString(new_dt.strftime("%Y-%m-%d %H:%M"), "yyyy-MM-dd HH:mm"))
+                        dt_edit.blockSignals(False)
 
-                self._update_row_diff_preview(row, item)
-                applied_count += 1
+                    self._update_row_diff_preview(row, item)
+                    applied_count += 1
 
-        self._update_table_summary()
+            self._update_table_summary()
+        finally:
+            self.table.setUpdatesEnabled(True)
         dir_label = "延後" if dir_mult > 0 else "提前"
         cat_name = "一般長片" if self.current_category == "regular" else ("Shorts 短影音" if self.current_category == "shorts" else "影片")
         self._log(f"⏩ 已將 {applied_count} 部【{cat_name}】排程時間統一 {dir_label} {shift_val} {self.combo_shift_unit.currentText()}。")
@@ -1202,21 +1218,25 @@ class YouTubeBatchSchedulerWidget(QWidget):
         visible_items = self._get_visible_items()
         applied_count = 0
 
-        for row, item in enumerate(visible_items):
-            if item.get("checked", True):
-                item["new_dt"] = target_dt
-                item["is_modified"] = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, item in enumerate(visible_items):
+                if item.get("checked", True):
+                    item["new_dt"] = target_dt
+                    item["is_modified"] = True
 
-                dt_edit = self.table.cellWidget(row, 6)
-                if isinstance(dt_edit, QDateTimeEdit):
-                    dt_edit.blockSignals(True)
-                    dt_edit.setDateTime(qdt)
-                    dt_edit.blockSignals(False)
+                    dt_edit = self.table.cellWidget(row, 6)
+                    if isinstance(dt_edit, QDateTimeEdit):
+                        dt_edit.blockSignals(True)
+                        dt_edit.setDateTime(qdt)
+                        dt_edit.blockSignals(False)
 
-                self._update_row_diff_preview(row, item)
-                applied_count += 1
+                    self._update_row_diff_preview(row, item)
+                    applied_count += 1
 
-        self._update_table_summary()
+            self._update_table_summary()
+        finally:
+            self.table.setUpdatesEnabled(True)
         self._log(f"📌 已將 {applied_count} 部影片統一設定為發布時間: {uni_str}。")
 
     def _apply_clear_schedule(self):

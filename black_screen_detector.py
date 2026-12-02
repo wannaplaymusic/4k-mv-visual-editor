@@ -38,9 +38,13 @@ except ImportError:
         return QUrl.fromLocalFile(os.path.join(workspace_dir, "dummy.html"))
 
 class CustomWebEnginePage(QWebEnginePage):
-    def __init__(self, log_callback, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.log_callback = log_callback
+    def __init__(self, log_callback=None, *args, **kwargs):
+        if isinstance(log_callback, QWidget):
+            super().__init__(log_callback, *args, **kwargs)
+            self.log_callback = getattr(log_callback.parent(), "handle_js_log", lambda *a: None)
+        else:
+            super().__init__(*args, **kwargs)
+            self.log_callback = log_callback or (lambda *a: None)
         try:
             self.featurePermissionRequested.connect(self._handle_feature_permission)
         except Exception:
@@ -399,6 +403,14 @@ class BlackScreenDetectorDialog(QDialog):
             self.log("🏁 所有模組自檢自測完成！", "success")
             self.finish_detection()
             return
+
+        if self.current_idx > 0 and self.current_idx % 40 == 0:
+            old_page = self.web_page
+            self.web_page = CustomWebEnginePage(self.handle_js_log, self.web_view)
+            self.web_view.setPage(self.web_page)
+            if old_page is not None:
+                old_page.deleteLater()
+            gc.collect()
             
         filename = self.files_to_test[self.current_idx]
         file_path = os.path.join(self.custom_visuals_dir, filename)
@@ -429,6 +441,8 @@ class BlackScreenDetectorDialog(QDialog):
         self.web_view.setHtml(html_content, base_url)
         self.tick_timer.start(1000)
 
+    process_next = load_next_module
+
     def on_timer_tick(self):
         if self.is_paused or self.is_aborted: return
         self.countdown -= 1
@@ -446,9 +460,6 @@ class BlackScreenDetectorDialog(QDialog):
           }
           
           try {
-            if (window.__drawCount > 5) {
-              return { status: 'ok', detail: 'Draw Loop Active (Count: ' + window.__drawCount + ')' };
-            }
             const helper = document.createElement('canvas');
             helper.width = 32;
             helper.height = 32;
@@ -467,31 +478,31 @@ class BlackScreenDetectorDialog(QDialog):
               maxVal = Math.max(maxVal, r, g, b);
             }
             
-            if (nonZeroCount >= 3 || sum > 300) {
-              return { status: 'ok', detail: 'Active Rendering (' + nonZeroCount + '/1024 active pixels, sum=' + sum + ')' };
-            }
-            if (window.__drawCount > 0) {
-              return { status: 'ok', detail: 'Draw Loop Active (Count: ' + window.__drawCount + ')' };
-            }
             if (alpha === 0) return { status: 'transparent', detail: 'Alpha = 0 across canvas' };
             if (maxVal <= 5 && sum <= 50) {
               return { status: 'black', detail: 'Pure Black (max=' + maxVal + ')' };
             }
             if (maxVal - minVal < 2 && nonZeroCount > 900) {
-              return { status: 'solid', detail: 'Solid Color (diff=' + (maxVal - minVal) + ')' };
+              return { status: 'solid', detail: 'Solid color screen' };
+            }
+            if (nonZeroCount >= 3 || sum > 300) {
+              return { status: 'ok', detail: 'Active Rendering (' + nonZeroCount + '/1024 active pixels, sum=' + sum + ')' };
             }
           } catch(e) {
-            if (window.__drawCount > 0) return { status: 'ok', detail: 'Draw Loop Active' };
+            if (window.__drawCount > 5 && c.width > 0 && c.height > 0) {
+              return { status: 'ok', detail: 'Draw Loop Active (Count: ' + window.__drawCount + ')' };
+            }
             try {
               let dataUrl = c.toDataURL('image/jpeg', 0.5);
               if (dataUrl && dataUrl.length > 500) {
                 return { status: 'ok', detail: 'Canvas DataURL Active' };
               }
             } catch(err2) {}
-            return { status: 'ok', detail: 'Protected Canvas Active' };
+            if (c.width > 0 && c.height > 0) {
+              return { status: 'ok', detail: 'Protected Canvas Active' };
+            }
           }
           
-          if (window.__drawCount > 0) return { status: 'ok', detail: 'Draw Loop Active' };
           return { status: 'black', detail: 'Canvas Inactive' };
         })()
         """

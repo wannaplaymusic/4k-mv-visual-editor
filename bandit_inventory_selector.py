@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import math
 import time
+import zlib
 import random
 import os
 import json
@@ -49,6 +50,98 @@ class BanditInventorySelector:
         self.entropy_min, self.entropy_max = entropy_target_range
         self.expressive_db = self._load_expressive_db()
         self.phenotype_clusters, self.module_to_cluster = self._load_phenotype_clusters()
+        # 創作者主權保留區 (Agency Partitioning: Human Pin / Ban 絕對優先權)
+        self.pinned_modules: Set[str] = set()
+        self.banned_modules: Set[str] = set()
+
+    def pin_module(self, module_id: str) -> None:
+        """創作者鎖定偏愛模組：賦予最高確定性選取優先權"""
+        key = str(module_id).strip()
+        if key:
+            self.banned_modules.discard(key)
+            self.pinned_modules.add(key)
+
+    def ban_module(self, module_id: str) -> None:
+        """創作者永久封殺模組：直接於策展階段硬排除"""
+        key = str(module_id).strip()
+        if key:
+            self.pinned_modules.discard(key)
+            self.banned_modules.add(key)
+
+    def clear_sovereignty(self) -> None:
+        self.pinned_modules.clear()
+        self.banned_modules.clear()
+
+    def select_diverse_subset_dpp(
+        self,
+        candidates: List[Dict[str, Any]],
+        quality_scores: List[float],
+        k: int = 4,
+    ) -> List[Dict[str, Any]]:
+        """
+        Determinantal Point Process (DPP) 貪婪 MAP 多樣性子集策展（Chen et al., NeurIPS/ICLR）：
+        在品質分數與「家族 / 表現型簇群 / 標籤 Jaccard 相似度」核矩陣上最大化行列式體積，
+        同時嚴格遵守創作者 Pin（必選）與 Ban（硬排除）主權約束。
+        """
+        if not candidates or k <= 0:
+            return []
+
+        valid_pairs = []
+        for mod, q in zip(candidates, quality_scores):
+            mid = str(mod.get("_filename_key") or mod.get("name") or "")
+            clean_mid = mid[:-5] if mid.endswith(".json") else mid
+            if mid in self.banned_modules or clean_mid in self.banned_modules:
+                continue
+            valid_pairs.append((mod, max(1e-4, float(q)), mid, clean_mid))
+
+        if not valid_pairs:
+            return []
+
+        selected_indices: List[int] = []
+        # 1. 先滿足創作者 Pin 模組
+        for idx, (_, _, mid, clean_mid) in enumerate(valid_pairs):
+            if (mid in self.pinned_modules or clean_mid in self.pinned_modules) and len(selected_indices) < k:
+                selected_indices.append(idx)
+
+        def _mod_similarity(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+            id_a = str(a.get("_filename_key") or a.get("name") or "")
+            id_b = str(b.get("_filename_key") or b.get("name") or "")
+            if id_a == id_b:
+                return 1.0
+            sim = 0.0
+            if extract_base_family(id_a) == extract_base_family(id_b):
+                sim = max(sim, 0.85)
+            ca = self.module_to_cluster.get(id_a)
+            cb = self.module_to_cluster.get(id_b)
+            if ca and cb and ca == cb:
+                sim = max(sim, 0.72)
+            ta = set(str(t).lower() for t in a.get("tags", []))
+            tb = set(str(t).lower() for t in b.get("tags", []))
+            if ta and tb:
+                jacc = len(ta & tb) / float(len(ta | tb))
+                sim = max(sim, 0.65 * jacc)
+            return min(0.99, sim)
+
+        # 2. DPP 貪婪正交排斥選取：最大化 quality * prod(1 - sim^2)
+        while len(selected_indices) < min(k, len(valid_pairs)):
+            best_idx = -1
+            best_gain = -1.0
+            for idx, (mod, q, _, _) in enumerate(valid_pairs):
+                if idx in selected_indices:
+                    continue
+                diversity_factor = 1.0
+                for s_idx in selected_indices:
+                    s = _mod_similarity(mod, valid_pairs[s_idx][0])
+                    diversity_factor *= max(0.05, 1.0 - s * s)
+                gain = q * diversity_factor
+                if gain > best_gain:
+                    best_gain = gain
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            selected_indices.append(best_idx)
+
+        return [valid_pairs[i][0] for i in selected_indices]
 
     def _load_expressive_db(self) -> Dict[str, Any]:
         if os.path.exists(EXPRESSIVE_DB_FILE):
@@ -78,7 +171,7 @@ class BanditInventorySelector:
                             p_state = prof.get("primary_psychological_state", "gen")[:4]
                             p_arch = prof.get("primary_archetype", "arch")[:4]
                             p_func = prof.get("narrative_function", "fn")[:4]
-                            sub_bucket = abs(hash(extract_base_family(mod_key))) % 8
+                            sub_bucket = zlib.crc32(extract_base_family(mod_key).encode('utf-8')) % 8
                             refined_cid = f"{cluster_id[:8]}_{p_state}_{p_arch}_{p_func}_{sub_bucket}"
                             clusters.setdefault(refined_cid, []).append(mod_key)
                             mod_map[mod_key] = refined_cid
@@ -104,6 +197,10 @@ class BanditInventorySelector:
         """
         mod_id = module.get("_filename_key") or module.get("name")
         clean_mod_id = mod_id[:-5] if str(mod_id).endswith(".json") else str(mod_id)
+        if mod_id in self.banned_modules or clean_mod_id in self.banned_modules:
+            return -1e6
+        if mod_id in self.pinned_modules or clean_mod_id in self.pinned_modules:
+            return 100.0
         mod_name = str(module.get("name") or mod_id).strip()
         mod_fam = extract_base_family(mod_id)
 
@@ -223,8 +320,8 @@ class BanditInventorySelector:
         elif (is_repaired or is_new_ingested) and used_count <= 1:
             repair_bonus = 1.2
 
-        base_utility = semantic_affinity * energy_fit * fatigue_factor * global_penalty
-        final_score = base_utility + ucb_bonus + repair_bonus
+        base_score = semantic_affinity * energy_fit
+        final_score = (base_score + ucb_bonus + repair_bonus) * fatigue_factor * global_penalty
 
         return max(0.001, final_score)
 
@@ -382,7 +479,7 @@ class BanditInventorySelector:
             total_s = sum(scores)
             probs = [s / total_s for s in scores] if total_s > 0 else None
 
-            chosen_mod = random.choices([item[1] for item in top_k], weights=probs, k=1)[0]
+            chosen_score, chosen_mod = random.choices(top_k, weights=probs, k=1)[0]
             chosen_id = chosen_mod.get("_filename_key") or chosen_mod.get("name")
             clean_chosen_id = chosen_id[:-5] if str(chosen_id).endswith(".json") else str(chosen_id)
             chosen_name = str(chosen_mod.get("name") or chosen_id).strip()
@@ -421,7 +518,7 @@ class BanditInventorySelector:
                 "symbolic_metaphors": profile.get("symbolic_metaphors", []),
                 "narrative_function": profile.get("narrative_function", "general"),
                 "target_energy": target_energy,
-                "bandit_score": round(top_k[0][0], 3)
+                "bandit_score": round(chosen_score, 3)
             })
 
         # 全局香農熵帶寬動態約束 (self.entropy_min <= H <= self.entropy_max)
@@ -429,11 +526,27 @@ class BanditInventorySelector:
         if not is_ambient_genre and len(results) >= 4 and len(available_modules) > len(results):
             effective_min_h = min(self.entropy_min, math.log2(len(results)) * 0.92)
             if entropy < effective_min_h:
+                is_hard_techno_genre = any(k in genre_str for k in ("hard_techno", "hard techno", "industrial", "schranz", "rave", "acid"))
+                def _is_gate_compatible(m: Dict[str, Any]) -> bool:
+                    mid_k = str(m.get("_filename_key") or m.get("name") or "")
+                    clean_mk = mid_k[:-5] if mid_k.endswith(".json") else mid_k
+                    if is_ambient_genre:
+                        from ambient_module_compatibility_gate import AmbientModuleCompatibilityGate
+                        if not hasattr(self, "_ambient_gate") or self._ambient_gate is None:
+                            self._ambient_gate = AmbientModuleCompatibilityGate()
+                        return (m.get("ambient_tier") or self._ambient_gate.get_module_tier(clean_mk, m)) != "RED"
+                    if is_hard_techno_genre:
+                        from hard_techno_compatibility_gate import HardTechnoModuleCompatibilityGate
+                        if not hasattr(self, "_hard_techno_gate") or self._hard_techno_gate is None:
+                            self._hard_techno_gate = HardTechnoModuleCompatibilityGate.get_instance()
+                        return (m.get("hard_techno_tier") or self._hard_techno_gate.get_module_tier(clean_mk, m)) != "RED"
+                    return m.get("ambient_tier") != "RED" and m.get("hard_techno_tier") != "RED"
+
                 # 找出重複指派的分鏡並替換為未使用高分候選以拉升香農熵至目標區間
                 seen_ids = set()
                 unused_mods = [
                     m for m in available_modules
-                    if (m.get("_filename_key") or m.get("name")) not in assigned_history
+                    if (m.get("_filename_key") or m.get("name")) not in assigned_history and _is_gate_compatible(m)
                 ]
                 for idx_r, r_item in enumerate(results):
                     mid = r_item["assigned_module_id"]

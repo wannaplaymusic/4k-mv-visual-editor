@@ -19,7 +19,7 @@
   // 全域 Ambient 色彩守護組態
   const config = {
     enabled: false,             // 預設關閉，由 Ambient 曲風或導演系統動態激活
-    chromaLimit: 0.075,         // 感知等距色度上限 (約相當於 HSL S <= 38%)
+    chromaLimit: 0.068,         // v2 統一感知等距色度硬頂 (<= 0.068)
     maxSaturation: 0.38,        // HSL 飽和度上限 (0.0 ~ 1.0)
     maxLightness: 0.88,         // 抑制爆發性純白高光 (0.0 ~ 1.0)
     minLightness: 0.08,         // 抑制死黑 (0.0 ~ 1.0)
@@ -70,13 +70,17 @@
     str = String(str).trim();
     if (str.startsWith('#')) {
       let hex = str.slice(1);
-      if (hex.length === 3) hex = hex.split('').map(c => c + c).join('');
+      if (hex.length === 3 || hex.length === 4) hex = hex.split('').map(c => c + c).join('');
       if (hex.length === 6) {
         const num = parseInt(hex, 16);
         return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255, a: 255 };
       }
+      if (hex.length === 8) {
+        const num = parseInt(hex, 16);
+        return { r: (num >>> 24) & 255, g: (num >>> 16) & 255, b: (num >>> 8) & 255, a: num & 255 };
+      }
     } else if (str.startsWith('rgb')) {
-      const match = str.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s\/]+([\d.]+))?\)/);
+      const match = str.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s\/]+([\d.%]+))?\)/);
       if (match) {
         return {
           r: parseInt(match[1], 10),
@@ -84,6 +88,14 @@
           b: parseInt(match[3], 10),
           a: match[4] !== undefined ? parseFloat(match[4]) * (match[4].includes('%') ? 2.55 : (parseFloat(match[4]) <= 1 ? 255 : 1)) : 255
         };
+      }
+    } else if (str.startsWith('hsl')) {
+      const match = str.match(/hsla?\(\s*([\d.]+)(?:deg)?[,\s]+([\d.]+)%[,\s]+([\d.]+)%(?:[,\s\/]+([\d.%]+))?\s*\)/);
+      if (match) {
+        const rgb = hslToRgb(parseFloat(match[1]), parseFloat(match[2]) / 100.0, parseFloat(match[3]) / 100.0);
+        const rawA = match[4];
+        const a = rawA !== undefined ? parseFloat(rawA) * (rawA.includes('%') ? 2.55 : (parseFloat(rawA) <= 1 ? 255 : 1)) : 255;
+        return { r: rgb.r, g: rgb.g, b: rgb.b, a };
       }
     }
     return null;
@@ -134,31 +146,97 @@
     };
   }
 
-  // 2. 核心重塑函數：明度分層雙色溫景深重映射 (Luminance-Stratified Dual-Pole Chromatic Depth v2.0)
+  // 1.5 真感知等距色彩空間轉換 (Björn Ottosson sRGB <-> Linear <-> Oklab <-> OKLCH + 色度壓縮)
+  function srgbToLinear(c) {
+    const v = c / 255.0;
+    return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  }
+
+  function linearToSrgbByte(v) {
+    const clamped = Math.max(0, Math.min(1, v));
+    const s = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1.0 / 2.4) - 0.055;
+    return Math.round(Math.max(0, Math.min(1, s)) * 255);
+  }
+
+  function rgbToOklab(r, g, b) {
+    const lr = srgbToLinear(r), lg = srgbToLinear(g), lb = srgbToLinear(b);
+    const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+    const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+    const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+    return {
+      L: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+      a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+      b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    };
+  }
+
+  function oklabToLinearRgb(L, a, b) {
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+    const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+    return {
+      r: +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      g: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      b: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    };
+  }
+
+  function rgbToOklch(r, g, b) {
+    const lab = rgbToOklab(r, g, b);
+    const C = Math.sqrt(lab.a * lab.a + lab.b * lab.b);
+    let h = Math.atan2(lab.b, lab.a) * (180.0 / Math.PI);
+    if (h < 0) h += 360.0;
+    return { L: lab.L, C, h };
+  }
+
+  function oklchToRgb(L, C, h) {
+    const rad = (h * Math.PI) / 180.0;
+    const cosH = Math.cos(rad), sinH = Math.sin(rad);
+    // 二分色度壓縮 (MINDE-style Gamut Mapping)：色相不偏移，僅平滑收斂色度至 sRGB 邊界
+    let lo = 0.0, hi = Math.max(0.0, C), best = oklabToLinearRgb(L, hi * cosH, hi * sinH);
+    const inGamut = (rgb) => rgb.r >= -1e-4 && rgb.r <= 1.0001 && rgb.g >= -1e-4 && rgb.g <= 1.0001 && rgb.b >= -1e-4 && rgb.b <= 1.0001;
+    if (!inGamut(best)) {
+      for (let iter = 0; iter < 10; iter++) {
+        const mid = 0.5 * (lo + hi);
+        const cand = oklabToLinearRgb(L, mid * cosH, mid * sinH);
+        if (inGamut(cand)) { lo = mid; best = cand; } else { hi = mid; }
+      }
+      best = oklabToLinearRgb(L, lo * cosH, lo * sinH);
+    }
+    return {
+      r: linearToSrgbByte(best.r),
+      g: linearToSrgbByte(best.g),
+      b: linearToSrgbByte(best.b)
+    };
+  }
+
+  config.rgbToOklch = rgbToOklch;
+  config.oklchToRgb = oklchToRgb;
+
+  // 2. 核心重塑函數：真 OKLCH 感知等距色度夾持與明度分層景深重映射 (v3.0 True OKLCH)
   function transformColorForAmbient(r, g, b, a, isBackground) {
     if (!config.enabled) return { r, g, b, a };
 
-    const hsl = rgbToHsl(r, g, b);
+    const lch = rgbToOklch(r, g, b);
+    const maxChroma = isBackground ? Math.min(config.chromaLimit * 0.68, 0.055) : config.chromaLimit;
+    let targetC = Math.min(lch.C, maxChroma);
+    let targetL = Math.max(config.minLightness, Math.min(config.maxLightness, lch.L));
+    let targetH = lch.h;
 
-    // 飽和度壓制至莫蘭迪/霧化安全邊界
-    let targetS = Math.min(hsl.s, isBackground ? 0.18 : config.maxSaturation);
-    let targetL = Math.max(config.minLightness, Math.min(config.maxLightness, hsl.l));
-    let targetH = hsl.h;
-
-    // 若導演系統指派了調色盤 (Luminance-Stratified Dual-Pole Palette Blend)
+    // 若導演系統指派了調色盤 (Oklab 線性混合避免灰泥色偏)
     if (config.paletteRgb && config.paletteRgb.length > 0) {
       if (config.mode === 'snap_to_palette' || config.mode === 'clamp_and_blend') {
         const palLen = config.paletteRgb.length;
         const isShadowLayer = Boolean(isBackground || targetL < 0.45);
-        // 暗部/背景錨定調色盤前半深邃冷色極 (Shadow Pole)，亮部前景錨定調色盤後半溫潤霧光極 (Highlight Pole)
         const startIdx = isShadowLayer ? 0 : Math.floor(palLen / 2);
         const endIdx = isShadowLayer ? Math.max(1, Math.ceil(palLen / 2)) : palLen;
 
         let bestColor = config.paletteRgb[startIdx];
         let minDiff = 999;
         for (let i = startIdx; i < endIdx; i++) {
-          const palHsl = config.paletteRgb[i].hsl;
-          const diff = Math.abs(palHsl.l - targetL);
+          const palLch = rgbToOklch(config.paletteRgb[i].r, config.paletteRgb[i].g, config.paletteRgb[i].b);
+          const diff = Math.abs(palLch.L - targetL);
           if (diff < minDiff) {
             minDiff = diff;
             bestColor = config.paletteRgb[i];
@@ -168,25 +246,28 @@
         if (config.mode === 'snap_to_palette') {
           return { r: bestColor.r, g: bestColor.g, b: bestColor.b, a };
         } else {
-          // 明度分層雙權重插值：背景/暗部強融合 (0.68/0.62) 退後至深邃背景，前景高光溫柔融合 (0.48) 保留立體空氣景深
           const ratio = isBackground ? 0.68 : (isShadowLayer ? 0.62 : 0.48);
-          const blendedR = Math.round(r * (1 - ratio) + bestColor.r * ratio);
-          const blendedG = Math.round(g * (1 - ratio) + bestColor.g * ratio);
-          const blendedB = Math.round(b * (1 - ratio) + bestColor.b * ratio);
-          // 再次安全夾取以防原色過強
-          const reHsl = rgbToHsl(blendedR, blendedG, blendedB);
-          const clamped = hslToRgb(reHsl.h, Math.min(reHsl.s, isBackground ? 0.18 : config.maxSaturation), Math.min(config.maxLightness, reHsl.l));
+          const labSrc = rgbToOklab(r, g, b);
+          const labPal = rgbToOklab(bestColor.r, bestColor.g, bestColor.b);
+          const mixL = Math.max(config.minLightness, Math.min(config.maxLightness, labSrc.L * (1 - ratio) + labPal.L * ratio));
+          const mixA = labSrc.a * (1 - ratio) + labPal.a * ratio;
+          const mixB = labSrc.b * (1 - ratio) + labPal.b * ratio;
+          const mixC = Math.min(Math.sqrt(mixA * mixA + mixB * mixB), maxChroma);
+          let mixH = Math.atan2(mixB, mixA) * (180.0 / Math.PI);
+          if (mixH < 0) mixH += 360.0;
+          const clamped = oklchToRgb(mixL, mixC, mixH);
           return { r: clamped.r, g: clamped.g, b: clamped.b, a };
         }
       }
     }
 
-    // 若設定了目標色相微漂移
+    // 若設定了目標色相微漂移 (最短弧角插值)
     if (config.targetHue !== null) {
-      targetH = targetH * 0.4 + config.targetHue * 0.6;
+      let diffH = ((config.targetHue - targetH + 540) % 360) - 180;
+      targetH = (targetH + diffH * 0.6 + 360) % 360;
     }
 
-    const clampedRgb = hslToRgb(targetH, targetS, targetL);
+    const clampedRgb = oklchToRgb(targetL, targetC, targetH);
     return { r: clampedRgb.r, g: clampedRgb.g, b: clampedRgb.b, a };
   }
 
@@ -213,6 +294,8 @@
               c._array[1] = trans.g / 255;
               c._array[2] = trans.b / 255;
             }
+            if ('hsba' in c) c.hsba = null;
+            if ('hsla' in c) c.hsla = null;
             return { p5Color: c, trans };
           }
         } catch (e) {}

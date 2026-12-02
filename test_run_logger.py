@@ -4,7 +4,10 @@ import json
 import time
 from datetime import datetime
 
+__test__ = False
+
 class TestRunLogger:
+    __test__ = False
     """
     4K MV 視覺模組 - 試運行審計與遙測日誌核心 (TestRunLogger)
     

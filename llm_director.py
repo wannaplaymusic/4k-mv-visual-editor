@@ -17,6 +17,7 @@ SENTINEL: Cognitive Adaptive Cinematography Director (CACD 2.0)
 import os
 import re
 import json
+import zlib
 import logging
 import time
 import math
@@ -31,8 +32,6 @@ except ImportError:
 
 from bandit_inventory_selector import BanditInventorySelector
 from director_choreographer import DirectorChoreographer
-from semantic_soft_projector import SemanticSoftProjector
-from surreal_director_bridge import SurrealCognitiveDirectorBridge
 
 logger = logging.getLogger("StandaloneInjector.LLMDirector")
 
@@ -509,16 +508,17 @@ class AuteurWorldviewOntologyEngine:
     - 結合 Valence, Arousal, Tension, Roughness 與 Genre Keywords
     - 記憶滑動窗口動態降權 (Recency Anti-Collision)，確保批量歌曲千姿百態
     """
+    _shared_recent_history: List[str] = []
 
-    def __init__(self, memory_window: int = 8):
+    def __init__(self, memory_window: int = 14):
         self.themes: List[Dict[str, Any]] = AUTEUR_THEMES
         self.themes_by_id: Dict[str, Dict[str, Any]] = {t["id"]: t for t in self.themes}
         self.memory_window: int = memory_window
-        self.recent_history: List[str] = []
+        self.recent_history: List[str] = self._shared_recent_history
 
     def reset_history(self):
         """ 清空歷史紀錄 """
-        self.recent_history.clear()
+        self._shared_recent_history.clear()
 
     def resolve_theme(self, audio_telemetry: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -553,8 +553,14 @@ class AuteurWorldviewOntologyEngine:
                 elif theme.get("genre_cluster") in ("神聖自然、生物泛靈與生態崩解", "超現實夢境與液態時間", "歷史記憶與檔案迴圈"):
                     score -= 7.0
             elif is_ambient_music:
-                # 硬性美學隔離：Ambient 優先選擇超現實夢境/神聖自然/歷史記憶等沉思世界觀，隔離高飽和賽博龐克與工業殘酷主義
-                if theme.get("genre_cluster") in ("超現實夢境與液態時間", "神聖自然、生物泛靈與生態崩解", "歷史記憶與檔案迴圈"):
+                # 硬性美學隔離：Ambient 優先選擇超現實夢境/神聖自然/歷史記憶/宇宙崇高/東方虛無等沉思世界觀，隔離高飽和賽博龐克與工業殘酷主義
+                if theme.get("genre_cluster") in (
+                    "超現實夢境與液態時間",
+                    "神聖自然、生物泛靈與生態崩解",
+                    "歷史記憶與檔案迴圈",
+                    "宇宙崇高與形而上超驗",
+                    "東方虛無、禪宗寂滅與時間雕刻",
+                ):
                     score += 4.2
                 elif theme.get("genre_cluster") in ("工業殘酷主義與重力塌陷", "賽博龐克、後人類與數位異化"):
                     score -= 6.5
@@ -591,25 +597,21 @@ class AuteurWorldviewOntologyEngine:
                 score += 0.5 * math.exp(-4.0 * (dist ** 2))
 
             # 5. 歷史使用降權 (Recency Anti-Collision Penalty)
-            # 防止連續排片時出現相同或頻繁世界觀
+            # 防止連續排片時出現相同或頻繁世界觀（確保整張專輯 10~14 首曲目零重複世界觀）
             if self.recent_history:
-                # 倒數第 1 首使用：重罰 -3.8
                 if len(self.recent_history) >= 1 and self.recent_history[-1] == t_id:
-                    score -= 3.8
-                # 倒數第 2 首使用：罰 -2.4
+                    score -= 12.0
                 elif len(self.recent_history) >= 2 and self.recent_history[-2] == t_id:
-                    score -= 2.4
-                # 倒數第 3 首使用：罰 -1.4
+                    score -= 10.5
                 elif len(self.recent_history) >= 3 and self.recent_history[-3] == t_id:
-                    score -= 1.4
-                # 窗口內其餘次數，每次扣 -0.6
+                    score -= 9.5
                 elif t_id in self.recent_history:
-                    score -= 0.6 * self.recent_history.count(t_id)
+                    score -= 8.0 * self.recent_history.count(t_id)
 
             # 6. 微小香農擾動 (打破邊界並列僵局，增加驚喜感)
             # 引入偽隨機但確定性受 BPM / 標題影響的微擾動
             bpm_seed = float(audio_telemetry.get('bpm', 120.0))
-            seed_factor = math.sin(bpm_seed * 13.37 + hash(t_id) % 100) * 0.12
+            seed_factor = math.sin(bpm_seed * 13.37 + zlib.crc32(t_id.encode('utf-8')) % 100) * 0.12
             score += seed_factor
 
             scores[t_id] = score
@@ -794,8 +796,6 @@ class LLMDirectorAgent:
         )
 
         # 6. 整合母題與多幕辯證標籤 + Ambient 分鏡級莫蘭迪色彩合約 (Per-Shot Ambient Color Policy)
-        genre_check = str(audio_telemetry.get("genre", "") or "").lower()
-        is_ambient_track = any(k in genre_check for k in ("ambient", "drone", "meditative", "downtempo", "chill", "atmospheric", "sleep", "new age", "new_age"))
         ambient_palettes_catalog = [
             ("nordic_glacier_mist", ["#121820", "#263442", "#4B6275", "#7C93A6", "#B8C7D4"], 205.0),
             ("morandi_ash_clay", ["#1C1A19", "#3B3735", "#69625E", "#998F89", "#C4BCB6"], 25.0),
@@ -864,8 +864,71 @@ class LLMDirectorAgent:
         available_modules: List[Dict[str, Any]],
         recent_used_keys: Optional[List[str]] = None
     ) -> Dict[str, Any]:
-        """ 確定性 0 延遲專家回退劇本生成 """
-        return self.generate_director_script(audio_telemetry, available_modules, recent_used_keys)
+        """ 確定性 0 延遲離線專家回退劇本生成 (不發起網路請求) """
+        storyboard_sections = audio_telemetry.get("storyboard", [])
+        if not storyboard_sections:
+            storyboard_sections = [
+                {"section": "Intro", "duration": 15.0},
+                {"section": "Verse", "duration": 30.0},
+                {"section": "Build-up", "duration": 15.0},
+                {"section": "Drop", "duration": 30.0},
+                {"section": "Outro", "duration": 15.0}
+            ]
+
+        genre_check_early = str(audio_telemetry.get("genre", "") or "").lower()
+        is_ambient_track = any(k in genre_check_early for k in ("ambient", "drone", "meditative", "downtempo", "chill", "atmospheric", "sleep", "new age", "new_age"))
+        if is_ambient_track and len(storyboard_sections) > 3:
+            storyboard_sections = coalesce_ambient_storyboard_sections(storyboard_sections, min_shot_dur=16.0, max_shot_dur=36.0)
+
+        auteur_theme = self._resolve_auteur_theme(audio_telemetry)
+        from bandit_inventory_selector import extract_base_family
+        recent_set = set(recent_used_keys or [])
+        recent_families = {extract_base_family(k) for k in recent_set if k}
+        historical_counts = {}
+        for m in available_modules:
+            k = m.get("_filename_key") or m.get("name")
+            fam = extract_base_family(k)
+            used = int(m.get("used_count", 0))
+            if k in recent_set:
+                used += 4
+            if fam and fam in recent_families:
+                used += 3
+            historical_counts[k] = used
+
+        bandit_assignments = self.bandit.select_modules_for_storyboard(
+            storyboard_sections=storyboard_sections,
+            available_modules=available_modules,
+            audio_telemetry=audio_telemetry,
+            historical_used_counts=historical_counts
+        )
+        shot_list, intensity_curve = self.choreographer.plan_cinematic_shots(
+            storyboard_sections=storyboard_sections,
+            audio_telemetry=audio_telemetry,
+            assigned_modules=bandit_assignments
+        )
+        num_shots = len(shot_list)
+        prog_len = len(auteur_theme["progression"])
+        for i, shot in enumerate(shot_list):
+            progress = i / max(1, num_shots - 1)
+            stage_idx = min(prog_len - 1, int(progress * prog_len))
+            shot["dialectical_stage"] = auteur_theme["progression"][stage_idx]
+            shot["symbolic_motif"] = auteur_theme["motif"]
+
+        manifesto = auteur_theme.get("manifesto", "")
+        return {
+            "theme_title": auteur_theme["title"],
+            "genre_cluster": auteur_theme.get("genre_cluster", "電影作者美學"),
+            "manifesto": manifesto,
+            "soul_theme": auteur_theme["id"],
+            "symbolic_motif": auteur_theme["motif"],
+            "motifs": auteur_theme.get("motifs", [auteur_theme["motif"]]),
+            "chromatic_narrative": auteur_theme["color_arc"],
+            "color_palette_mood": auteur_theme["color_arc"],
+            "recommended_fx": list(auteur_theme.get("recommended_fx", [])),
+            "director_statement": f"「{manifesto}」\n劇作理念：圍繞「{auteur_theme['motif']}」作者母題，落地四幕辯證演進與 Walter Murch 情感切分。",
+            "shot_list": shot_list,
+            "intensity_curve": intensity_curve or [0.3, 0.5, 0.9, 0.4]
+        }
 
     def _query_llm_with_timeout(
         self,
@@ -892,7 +955,7 @@ Output strictly valid JSON with no markdown:
             "stream": False,
             "format": "json",
             "options": {
-                "num_predict": 96,
+                "num_predict": 512,
                 "temperature": 0.7
             }
         }
@@ -905,18 +968,8 @@ Output strictly valid JSON with no markdown:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode('utf-8'))
             raw_response = data.get("response", "{}")
-            if "<think>" in raw_response and "</think>" in raw_response:
-                raw_response = raw_response.split("</think>")[-1].strip()
+            raw_response = re.sub(r'<think>[\s\S]*?</think>', '', raw_response, flags=re.IGNORECASE).strip()
+            match = re.search(r'\{[\s\S]*\}', raw_response)
+            if match:
+                raw_response = match.group(0)
             return json.loads(raw_response)
-
-    def generate_shot_list(self, song_telemetry: Dict[str, Any]) -> Dict[str, Any]:
-        """ 向後相容接口 """
-        script = self.generate_director_script(song_telemetry, [])
-        return {
-            "aesthetic_theme": script.get("theme_title", "CyberGlitch"),
-            "signature_fx": ["bayer_dither", "crt_scanline", "chromatic_aberration"],
-            "color_mood": script.get("color_palette_mood", "Cyberpunk Neon"),
-            "camera_framing": ["WIDE_ENV", "MEDIUM_MAIN", "MACRO_DETAIL", "WHIP_PAN_GLITCH", "ZOOM_BURST"],
-            "intensity_curve": script.get("intensity_curve", [0.3, 0.5, 0.9, 0.6, 0.3]),
-            "fullscreen_fit_mode": "fill"
-        }

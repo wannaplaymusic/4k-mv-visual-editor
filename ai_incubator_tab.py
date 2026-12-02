@@ -5,11 +5,10 @@ import hashlib
 import time
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
-    QTextEdit, QLineEdit, QComboBox, QProgressBar, QCheckBox,
-    QGroupBox, QScrollArea, QFrame, QMessageBox, QSizePolicy
+    QTextEdit, QLineEdit, QComboBox, QProgressBar,
+    QGroupBox, QScrollArea, QMessageBox, QSizePolicy
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 
 from code_injector import CodeEditor
 from ai_code_generator import AICodeGenerator
@@ -549,11 +548,6 @@ class AIIncubatorTab(QWidget):
         tags_row.addWidget(self.ai_tags_display, 1)
         meta_layout.addLayout(tags_row)
 
-        self.section_fitness_display = QLabel("")
-        self.section_fitness_display.hide()
-        self.energy_display = QLabel("")
-        self.energy_display.hide()
-
         layout.addWidget(meta_box)
 
         # 6. Progress & Actions Deck
@@ -809,7 +803,11 @@ class AIIncubatorTab(QWidget):
         if hasattr(self.app, 'log_to_console'):
             self.app.log_to_console("[AI 孵化器] 生成成功。")
             
-        self.request_ai_tags()
+        suggested_tags = result.get("suggested_tags")
+        if suggested_tags and isinstance(suggested_tags, dict):
+            self.on_tags_suggested(suggested_tags)
+        else:
+            self.request_ai_tags()
 
     def on_generation_failed(self, error: str):
         self.progress_bar.hide()
@@ -898,6 +896,10 @@ class AIIncubatorTab(QWidget):
         self.tag_worker.start()
 
     def on_tags_suggested(self, tags: dict):
+        if isinstance(tags, dict):
+            sec_fit = tags.get("section_fitness") or tags.get("section_scores") or {"intro": 0.5, "verse": 0.5, "build": 0.5, "drop": 0.5, "outro": 0.5}
+            tags["section_fitness"] = sec_fit
+            tags["section_scores"] = sec_fit
         style_tags = tags.get("style_tags", [])
         self.ai_tags_display.setText(", ".join(style_tags) if style_tags else "無")
         self.current_tags = tags

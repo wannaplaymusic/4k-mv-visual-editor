@@ -29,5 +29,8 @@
     "needs_qc_repair": false,
     "qc_reject_reason": "",
     "is_starred": true,
-    "used_count": 0
+    "used_count": 1,
+    "used_in_videos": [
+        "Broken Glass.mp4"
+    ]
 }

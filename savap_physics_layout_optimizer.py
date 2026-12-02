@@ -372,4 +372,4 @@ class SAVAPPhysicsEngine:
                 "aesthetic_category": "ambient_monolith" if idx == 0 else "ambient_ethereal_satellite"
             })
 
-        return ambient_layout
+        return self.balance_scene_torque(ambient_layout)

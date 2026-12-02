@@ -14,11 +14,9 @@ import os
 import sys
 import argparse
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from youtube_uploader_engine import (
     YouTubeUploaderEngine,
-    CredentialPoolManager,
     GOOGLE_API_AVAILABLE
 )
 

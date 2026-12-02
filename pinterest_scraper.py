@@ -3,6 +3,7 @@ import re
 import cv2
 import numpy as np
 import urllib.request
+import urllib.parse
 from PIL import Image
 
 class PinterestSurrealScraper:
@@ -16,7 +17,7 @@ class PinterestSurrealScraper:
         os.makedirs(self.cache_dir, exist_ok=True)
 
     def fetch_pinterest_element(self, keyword: str, element_id: str) -> Image.Image:
-        """嘗試從網路/Pinterest 搜尋並抓取原圖，若離線或防爬蟲則啟動高精生成保底"""
+        """從快取讀取或立即啟動高精古典超現實圖元程序化生成 (避免等待已停用的 source.unsplash.com)"""
         clean_kw = re.sub(r'[^a-zA-Z0-9]', '_', keyword.lower())
         cache_file = os.path.join(self.cache_dir, f"{element_id}_{clean_kw}.png")
         
@@ -26,25 +27,8 @@ class PinterestSurrealScraper:
             except Exception:
                 pass
 
-        # 網路採集嘗試 (透過開放高清水印圖庫或原圖搜尋)
-        img = None
-        try:
-            query = urllib.parse.quote(f"{keyword} transparent background engraving vintage")
-            # 嘗試檢索公共超現實高清圖庫
-            url = f"https://source.unsplash.com/featured/800x800/?{urllib.parse.quote(keyword)}"
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = resp.read()
-                from io import BytesIO
-                loaded = Image.open(BytesIO(data)).convert("RGBA")
-                if loaded.width >= 400 and loaded.height >= 400:
-                    img = loaded
-        except Exception:
-            img = None
-
-        # 若網路未果，自動啟動「高精古典超現實圖元程序化生成」
-        if img is None:
-            img = self.generate_procedural_surreal_asset(keyword, element_id)
+        # 直接啟動高精古典超現實圖元程序化生成
+        img = self.generate_procedural_surreal_asset(keyword, element_id)
 
         try:
             img.save(cache_file)

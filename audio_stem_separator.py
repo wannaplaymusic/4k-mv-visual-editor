@@ -39,7 +39,9 @@ class AudioStemSeparator:
         self,
         audio_input: Union[str, np.ndarray],
         sr: int = 44100,
-        hop_length: int = 1024
+        hop_length: int = 1024,
+        y_harm: Optional[np.ndarray] = None,
+        y_perc: Optional[np.ndarray] = None
     ) -> Dict[str, dict]:
         """
         將音訊拆解為 Drums, Bass, Vocals, Other 四個獨立音軌。
@@ -66,41 +68,64 @@ class AudioStemSeparator:
                 logger.warning(f"ONNX 神經分離推論異常，自動平滑回退: {e}")
 
         # 執行高品質物理聲學分軌 (Acoustic Filterbank + HPSS)
-        return self._separate_acoustic_physics(y, sr, hop_length)
+        return self._separate_acoustic_physics(y, sr, hop_length, y_harm=y_harm, y_perc=y_perc)
 
-    def _separate_acoustic_physics(self, y: np.ndarray, sr: int, hop_length: int) -> Dict[str, dict]:
+    def _separate_acoustic_physics(
+        self,
+        y: np.ndarray,
+        sr: int,
+        hop_length: int,
+        y_harm: Optional[np.ndarray] = None,
+        y_perc: Optional[np.ndarray] = None
+    ) -> Dict[str, dict]:
         """基於 HPSS 與精確 Hz 臨界頻帶的物理聲學四軌分離演算法"""
-        # 1. HPSS 諧波與打擊樂分離
-        y_harm, y_perc = librosa.effects.hpss(y, margin=(1.2, 2.0))
+        # 1. HPSS 諧波與打擊樂分離 (若外部已計算則直接復用，避免重複 STFT/HPSS)
+        if y_harm is None or y_perc is None:
+            y_harm, y_perc = librosa.effects.hpss(y, margin=(1.2, 2.0))
 
         # 2. Drums 軌道: HPSS 打擊分量 + 低頻衝擊
         drums_wave = y_perc
 
         # 3. Bass 軌道: 諧波分量之 20Hz ~ 250Hz 低通濾波
-        nyquist = sr * 0.5
-        b_low, a_low = signal.butter(4, min(250.0 / nyquist, 0.99), btype='low')
+        nyquist = max(float(sr) * 0.5, 1.0)
+        low_bass_cut = min(max(250.0 / nyquist, 0.01), 0.99)
+        b_low, a_low = signal.butter(4, low_bass_cut, btype='low')
         bass_wave = signal.filtfilt(b_low, a_low, y_harm)
 
         # 4. Vocals 軌道: 諧波分量之人聲共振帶 (300Hz ~ 3400Hz 帶通濾波)
-        low_cut = 300.0 / nyquist
-        high_cut = min(3400.0 / nyquist, 0.99)
+        low_cut = min(max(300.0 / nyquist, 0.01), 0.45)
+        high_cut = min(max(3400.0 / nyquist, low_cut + 0.05), 0.99)
         b_voc, a_voc = signal.butter(4, [low_cut, high_cut], btype='band')
         vocals_wave = signal.filtfilt(b_voc, a_voc, y_harm)
 
         # 5. Other 軌道: 殘餘諧波與高頻氛圍 (Pad, Synth, Strings, FX)
         other_wave = y_harm - (bass_wave * 0.8 + vocals_wave * 0.8)
 
-        # 6. 計算各軌動態能量包絡 (RMS + 對數壓縮 + 歸一化)
-        def compute_envelope(w):
+        # 6. 計算各軌動態能量包絡（全曲聯合響度歸一化 Joint Loudness Normalization）
+        # 杜絕單軌獨立歸一化將純器樂曲的微弱中頻殘留偽造成 1.0 人聲能量
+        def raw_log_rms(w):
             rms = librosa.feature.rms(y=w, frame_length=2048, hop_length=hop_length)[0]
-            log_rms = np.log1p(rms * 10.0)
-            max_val = np.max(log_rms) + 1e-8
-            return np.clip(log_rms / max_val, 0.0, 1.0)
+            return np.log1p(rms * 10.0).astype(np.float32)
 
-        env_drums = compute_envelope(drums_wave)
-        env_bass = compute_envelope(bass_wave)
-        env_vocals = compute_envelope(vocals_wave)
-        env_other = compute_envelope(other_wave)
+        raw_drums = raw_log_rms(drums_wave)
+        raw_bass = raw_log_rms(bass_wave)
+        raw_vocals = raw_log_rms(vocals_wave)
+        raw_other = raw_log_rms(other_wave)
+
+        joint_ref = max(
+            float(np.max(raw_drums)) if len(raw_drums) > 0 else 0.0,
+            float(np.max(raw_bass)) if len(raw_bass) > 0 else 0.0,
+            float(np.max(raw_vocals)) if len(raw_vocals) > 0 else 0.0,
+            float(np.max(raw_other)) if len(raw_other) > 0 else 0.0,
+        )
+        if joint_ref <= 1e-5:
+            zero_env = np.zeros_like(raw_drums, dtype=np.float32)
+            env_drums = env_bass = env_vocals = env_other = zero_env
+        else:
+            env_drums = np.clip(raw_drums / joint_ref, 0.0, 1.0)
+            env_bass = np.clip(raw_bass / joint_ref, 0.0, 1.0)
+            env_vocals = np.clip(raw_vocals / joint_ref, 0.0, 1.0)
+            env_other = np.clip(raw_other / joint_ref, 0.0, 1.0)
 
         times = librosa.frames_to_time(np.arange(len(env_drums)), sr=sr, hop_length=hop_length)
 
@@ -143,15 +168,25 @@ class AudioStemSeparator:
         other_wave = stems_data[2]
         vocals_wave = stems_data[3]
 
-        def compute_envelope(w):
+        def raw_log_rms(w):
             rms = librosa.feature.rms(y=w, frame_length=2048, hop_length=hop_length)[0]
-            log_rms = np.log1p(rms * 10.0)
-            return np.clip(log_rms / (np.max(log_rms) + 1e-8), 0.0, 1.0)
+            return np.log1p(rms * 10.0).astype(np.float32)
 
-        env_drums = compute_envelope(drums_wave)
-        env_bass = compute_envelope(bass_wave)
-        env_vocals = compute_envelope(vocals_wave)
-        env_other = compute_envelope(other_wave)
+        raw_drums = raw_log_rms(drums_wave)
+        raw_bass = raw_log_rms(bass_wave)
+        raw_vocals = raw_log_rms(vocals_wave)
+        raw_other = raw_log_rms(other_wave)
+        joint_ref = max(
+            float(np.max(raw_drums)) if len(raw_drums) > 0 else 0.0,
+            float(np.max(raw_bass)) if len(raw_bass) > 0 else 0.0,
+            float(np.max(raw_vocals)) if len(raw_vocals) > 0 else 0.0,
+            float(np.max(raw_other)) if len(raw_other) > 0 else 0.0,
+            1e-8,
+        )
+        env_drums = np.clip(raw_drums / joint_ref, 0.0, 1.0)
+        env_bass = np.clip(raw_bass / joint_ref, 0.0, 1.0)
+        env_vocals = np.clip(raw_vocals / joint_ref, 0.0, 1.0)
+        env_other = np.clip(raw_other / joint_ref, 0.0, 1.0)
         times = librosa.frames_to_time(np.arange(len(env_drums)), sr=sr, hop_length=hop_length)
 
         return {

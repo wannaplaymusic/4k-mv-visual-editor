@@ -17,7 +17,6 @@ from p5_template_generator import P5SurrealTemplateGenerator
 from surreal_theme_engine import SurrealThemeConceptEngine
 from pinterest_scraper import PinterestSurrealScraper
 from multi_element_orchestrator import MultiElementSceneOrchestrator
-from aesthetic_layout_optimizer import AestheticLayoutOptimizer
 from sota_composition_optimizer import SOTACompositionOptimizer
 from neural_aesthetic_scorer import NeuralAestheticScorer
 from surreal_36_styles import Surreal36MasterMatrix
@@ -87,14 +86,14 @@ class SurrealPipelineWorker(QThread):
                 raw_img = scraper.fetch_pinterest_element(elem["keyword"], f"{asset_id}_{idx}")
                 nobg_img = processor.tight_crop_alpha(processor.remove_background(raw_img))
 
-                # 若選擇隨機 AI Auto-Match，則利用語義分析自動匹配最佳風格
-                if "隨機" in p_style_text or "Auto" in p_style_text:
+                # 若選擇隨機 AI Auto-Match 或選中了分類分隔標題，則利用語義分析自動匹配最佳風格
+                if "隨機" in p_style_text or "Auto" in p_style_text or "───" in p_style_text:
                     p_key = Surreal36MasterMatrix.match_best_style(elem["keyword"])
                     self.log_signal.emit(f"  🎨 AI 語義適配主風格: [{elem['keyword']}] -> {p_key}", False)
                 else:
                     p_key = p_style_text
 
-                s_key = s_style_text if ("隨機" not in s_style_text and "Auto" not in s_style_text) else "raw_alpha"
+                s_key = s_style_text if ("隨機" not in s_style_text and "Auto" not in s_style_text and "───" not in s_style_text) else "raw_alpha"
 
                 # 應用 36 大流派矩陣 + 雙大師風格雜交 (1296 種組合) + 確定性種子擾動
                 elem_seed = self.seed + idx * 137
@@ -133,6 +132,12 @@ class SurrealPipelineWorker(QThread):
 
             orchestrator = MultiElementSceneOrchestrator()
             orchestrated_scene = orchestrator.orchestrate(processed_assets, topology_mode="auto")
+            orch_map = {el.get("id"): el for el in orchestrated_scene.get("elements", []) if el.get("id") is not None}
+            for opt_el in optimized_elements:
+                o_el = orch_map.get(opt_el.get("id"), {})
+                for k, v in o_el.items():
+                    if k not in opt_el:
+                        opt_el[k] = v
             orchestrated_scene["elements"] = optimized_elements
             orchestrated_scene["aesthetic_eval"] = eval_res
 

@@ -371,8 +371,12 @@ class CredentialPoolManager:
                 creds = flow.run_local_server(port=headless_port)
 
             if creds:
-                with open(token_file, "w", encoding="utf-8") as token_out:
+                tmp_token_file = token_file.with_suffix(".json.tmp")
+                with open(tmp_token_file, "w", encoding="utf-8") as token_out:
                     token_out.write(creds.to_json())
+                os.chmod(tmp_token_file, 0o600)
+                os.replace(tmp_token_file, token_file)
+                os.chmod(token_file, 0o600)
 
         # Build YouTube v3 service
         if not creds:
@@ -409,9 +413,13 @@ class YouTubeUploaderEngine:
         """Fetches title, id, and customUrl of the currently authenticated channel."""
         if not self.service:
             self.connect()
+        if not self.service:
+            return {"error": "Not authenticated", "id": "", "title": "未知頻道", "custom_url": "", "description": ""}
         try:
             req = self.service.channels().list(part="snippet", mine=True)
             resp = req.execute()
+            proj = self.cred_manager.get_active_secret_file().stem if self.cred_manager.get_active_secret_file() else "default"
+            quota_tracker.record_action(proj, "channels.list")
             items = resp.get("items", [])
             if items:
                 snippet = items[0].get("snippet", {})
@@ -446,7 +454,7 @@ class YouTubeUploaderEngine:
         if sys.platform == "darwin" and self._caffeinate_proc is None:
             try:
                 self._caffeinate_proc = subprocess.Popen(
-                    ["caffeinate", "-d", "-i", "-s"],
+                    ["caffeinate", "-d", "-i", "-s", "-w", str(os.getpid())],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL
                 )
@@ -480,6 +488,8 @@ class YouTubeUploaderEngine:
                 maxResults=50
             )
             resp = req.execute()
+            proj = self.cred_manager.get_active_secret_file().stem if self.cred_manager.get_active_secret_file() else "default"
+            quota_tracker.record_action(proj, "playlists.list")
             for item in resp.get("items", []):
                 playlists.append({
                     "id": item["id"],
@@ -873,32 +883,32 @@ class YouTubeUploaderEngine:
             import cv2
             import numpy as np
             cap = cv2.VideoCapture(video_path)
-            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            duration = total_frames / fps if fps > 0 else 0
+            try:
+                fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                duration = total_frames / fps if fps > 0 else 0
 
-            if duration <= 1:
+                if duration <= 1:
+                    return None
+
+                # Sample 8 candidates across the video (15% to 75%)
+                candidates = np.linspace(duration * 0.15, duration * 0.75, 8)
+                best_frame = None
+                best_score = -1.0
+
+                for sec in candidates:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
+                    ret, frame = cap.read()
+                    if ret and frame is not None:
+                        mean_b = float(np.mean(frame))
+                        std_c = float(np.std(frame))
+                        if 20 < mean_b < 235:
+                            score = std_c * 1.5 + min(mean_b, 120.0)
+                            if score > best_score:
+                                best_score = score
+                                best_frame = frame
+            finally:
                 cap.release()
-                return None
-
-            # Sample 8 candidates across the video (15% to 75%)
-            candidates = np.linspace(duration * 0.15, duration * 0.75, 8)
-            best_frame = None
-            best_score = -1.0
-
-            for sec in candidates:
-                cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
-                ret, frame = cap.read()
-                if ret and frame is not None:
-                    mean_b = float(np.mean(frame))
-                    std_c = float(np.std(frame))
-                    if 20 < mean_b < 235:
-                        score = std_c * 1.5 + min(mean_b, 120.0)
-                        if score > best_score:
-                            best_score = score
-                            best_frame = frame
-
-            cap.release()
 
             if best_frame is None:
                 return None
@@ -1123,7 +1133,9 @@ class YouTubeUploaderEngine:
         auto_comment: bool = True,
         album_nav: Optional[Dict[str, str]] = None,
         progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
-        status_cb: Optional[Callable[[str], None]] = None
+        status_cb: Optional[Callable[[str], None]] = None,
+        qc_report: Optional[Dict[str, Any]] = None,
+        manual_override: bool = False,
     ) -> Dict[str, Any]:
         """
         Uploads a video to YouTube with resumable chunked upload.
@@ -1131,7 +1143,16 @@ class YouTubeUploaderEngine:
         - auto_thumbnail: extracts 4K non-black high-contrast frame and sets as custom thumbnail.
         - auto_comment: posts initial engagement comment with playlist link.
         - album_nav: dict with prev_title, prev_url, next_title, next_url, playlist_url to chain in description.
+        - qc_report / manual_override: P2-B 發行品質閘門，低於標準或偵測同質化/熔斷時自動阻斷上傳。
         """
+        if qc_report is not None:
+            from distribution_quality_gate import evaluate_release_quality_gate
+            gate = evaluate_release_quality_gate(qc_report, manual_override=manual_override)
+            if not gate.approved:
+                if status_cb:
+                    status_cb(gate.reason)
+                raise ValueError(gate.reason)
+
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"Video file not found: {video_path}")
 
@@ -1226,6 +1247,8 @@ class YouTubeUploaderEngine:
                     body=body,
                     media_body=media
                 )
+                proj = self.cred_manager.get_active_secret_file().stem if self.cred_manager.get_active_secret_file() else "default"
+                q = quota_tracker.record_action(proj, "videos.insert")
 
                 # Chunked upload loop with automatic resumable retry on network interrupts
                 response = None
@@ -1248,7 +1271,12 @@ class YouTubeUploaderEngine:
                         # Check for non-recoverable client HTTP errors
                         if isinstance(chunk_err, HttpError):
                             # Fatal client errors or quotaExceeded need to break to outer handler
-                            if chunk_err.resp.status in (400, 401, 403, 404) or "quota" in err_str.lower():
+                            if (
+                                chunk_err.resp.status in (400, 401, 403, 404, 429)
+                                or "quota" in err_str.lower()
+                                or "uploadlimitexceeded" in err_str.lower()
+                                or "insufficientpermissions" in err_str.lower()
+                            ):
                                 raise chunk_err
 
                         # Transient / Network error: perform exponential backoff and resume chunk
@@ -1329,6 +1357,7 @@ class YouTubeUploaderEngine:
                             status_cb(f"⚠️ 發表留言時略過: {e}")
 
                 result_info = {
+                    "id": video_id,
                     "video_id": video_id,
                     "url": video_url,
                     "studio_url": f"https://studio.youtube.com/video/{video_id}/edit",
@@ -1341,8 +1370,6 @@ class YouTubeUploaderEngine:
 
                 upload_duration = max(0.1, time.time() - start_time)
                 avg_speed_mb = (file_size / (1024 * 1024)) / upload_duration
-                proj = self.cred_manager.get_active_secret_file().stem if self.cred_manager.get_active_secret_file() else "default"
-                q = quota_tracker.record_action(proj, "videos.insert")
                 logger.info(
                     f"📊 [Transfer Metrics] File: '{os.path.basename(video_path)}' | Size: {file_size/(1024**3):.2f} GB | "
                     f"Time: {upload_duration:.1f}s | Avg Speed: {avg_speed_mb:.2f} MB/s | "
@@ -1356,8 +1383,10 @@ class YouTubeUploaderEngine:
                 return result_info
 
             except HttpError as http_err:
-                # Detect quotaExceeded
                 error_content = str(http_err)
+                if "uploadLimitExceeded" in error_content or "insufficientPermissions" in error_content:
+                    raise http_err
+                # Detect quotaExceeded
                 if "quotaExceeded" in error_content or http_err.resp.status in (403, 429):
                     if status_cb:
                         status_cb(f"⚠️ Project quota exceeded ({http_err.resp.status}). Attempting credential rotation...")

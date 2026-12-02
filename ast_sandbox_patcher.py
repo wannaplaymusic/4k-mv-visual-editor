@@ -62,7 +62,22 @@ class ASTSandboxPatcher:
                 f"{{ console.warn('Sandbox: For-loop timeout limit reached'); break; }} {body} }} }}"
             )
 
-        patched = re.sub(r'\bwhile\s*\(([^()\n]*)\)\s*\{([^{}]*)\}', _replace_while, js_code)
+        # 先遮罩字串字面量、反引號 GLSL 模板字串與註解，避免迴圈正則破壞著色器或字串內容
+        tokens = []
+        def _mask(match):
+            idx = len(tokens)
+            tokens.append(match.group(0))
+            return f"__AST_MASKED_TOKEN_{idx}__"
+
+        token_pattern = re.compile(
+            r'(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/)'
+        )
+        masked = token_pattern.sub(_mask, js_code)
+
+        patched = re.sub(r'\bwhile\s*\(([^()\n]*)\)\s*\{([^{}]*)\}', _replace_while, masked)
         patched = re.sub(r'\bfor\s*\(([^;()\n]*);([^;()\n]*);([^()\n]*)\)\s*\{([^{}]*)\}', _replace_for, patched)
+
+        for idx, tok in enumerate(tokens):
+            patched = patched.replace(f"__AST_MASKED_TOKEN_{idx}__", tok)
 
         return cls.GUARD_HEADER + "\n" + patched

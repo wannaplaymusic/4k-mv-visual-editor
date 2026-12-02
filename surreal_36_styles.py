@@ -256,22 +256,6 @@ class Surreal36MasterMatrix:
         return items
 
     @classmethod
-    def get_deterministic_params(cls, seed_string: str) -> dict:
-        """32-bit Hash Seed 參數化微調 (Parametric Jittering)"""
-        hash_val = int(hashlib.md5(seed_string.encode('utf-8')).hexdigest()[:8], 16)
-        rng = random.Random(hash_val)
-        return {
-            "seed_int": hash_val % 1000000,
-            "hatch_density": rng.randint(6, 32),
-            "grain_amount": rng.uniform(0.08, 0.45),
-            "edge_thresh1": rng.randint(20, 60),
-            "edge_thresh2": rng.randint(90, 160),
-            "bloom_intensity": rng.uniform(1.1, 1.6),
-            "chroma_shift": rng.randint(2, 8),
-            "tint_warmth": rng.uniform(0.85, 1.25)
-        }
-
-    @classmethod
     def match_best_style(cls, keyword: str) -> str:
         """AI 語義自動適配 36 大流派"""
         kw = keyword.lower()
@@ -298,3 +282,69 @@ class Surreal36MasterMatrix:
 
         keys = list(cls.STYLE_CATALOG_36.keys())
         return keys[sum(ord(c) for c in kw) % (len(keys) - 1)]
+
+    @classmethod
+    def get_artisan_design_tokens(cls, style_key: str) -> dict:
+        """
+        對接 claude-artisan 199 流派與 frontend-design 八大錨點：
+        將 36 大超現實大師風格映射為精確的排版、色彩與字體 Design Tokens。
+        """
+        meta = cls.STYLE_CATALOG_36.get(style_key, cls.STYLE_CATALOG_36["raw_alpha"])
+        tags = meta.get("tags", [])
+        era = next((t.split(":", 1)[1] for t in tags if t.startswith("era:")), "material")
+
+        era_token_map = {
+            "classical": {
+                "anchor": "Cinematic Dark / Classical Editorial",
+                "bg_hex": "#0B0D10",
+                "fg_hex": "#F4F1EA",
+                "accent_hex": "#D4A359",
+                "font_display": "Instrument Serif, Georgia, Songti TC, serif",
+                "radius_px": 0
+            },
+            "montage": {
+                "anchor": "Lo-Fi / Editorial Collage",
+                "bg_hex": "#E8E0C0",
+                "fg_hex": "#161616",
+                "accent_hex": "#C8102E",
+                "font_display": "Helvetica Neue, PingFang TC, sans-serif",
+                "radius_px": 0
+            },
+            "eastern": {
+                "anchor": "Organic Ink / Minimalist Editorial",
+                "bg_hex": "#0F1215",
+                "fg_hex": "#EDEAE2",
+                "accent_hex": "#B5894C",
+                "font_display": "Songti TC, Noto Serif TC, serif",
+                "radius_px": 0
+            },
+            "anime": {
+                "anchor": "Retro-Futuristic / Kinetic Cel",
+                "bg_hex": "#090A0D",
+                "fg_hex": "#F2F4F8",
+                "accent_hex": "#FF4F00",
+                "font_display": "Geist, Helvetica Neue, PingFang TC, sans-serif",
+                "radius_px": 2
+            },
+            "cyber": {
+                "anchor": "Industrial Terminal / Brutalist",
+                "bg_hex": "#000000",
+                "fg_hex": "#F2F4F8",
+                "accent_hex": "#00E676",
+                "font_display": "Geist Mono, SF Mono, Menlo, monospace",
+                "radius_px": 0
+            },
+            "material": {
+                "anchor": "Swiss International Grid",
+                "bg_hex": "#050505",
+                "fg_hex": "#FFFFFF",
+                "accent_hex": "#FFB800",
+                "font_display": "Helvetica Neue, Geist, PingFang TC, sans-serif",
+                "radius_px": 0
+            }
+        }
+        tokens = dict(era_token_map.get(era, era_token_map["material"]))
+        tokens["style_key"] = style_key
+        tokens["style_name"] = meta["name"]
+        tokens["lighting"] = meta["lighting"]
+        return tokens

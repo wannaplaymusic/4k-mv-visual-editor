@@ -122,3 +122,17 @@ class FluidSimulator:
         map_y = (y_grid + dy).astype(np.float32)
         return cv2.remap(img_np, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 ```
+
+
+## 3. SOTA 物理湧現動力學引擎 (`emergent_physics_engine.py`)
+
+本專案新增向量化物理湧現模組 `emergent_physics_engine.py`，提供四類純數學湧現力場：
+1. **Bridson Curl Noise (`CurlNoiseFluidField`)**：於取旋度前對位能場乘以空間音訊調變 $A(\mathbf{x})$，即 $\mathbf{v} = \nabla \times (A(\mathbf{x})\boldsymbol{\psi}(\mathbf{x}, t))$，數學保證 $\nabla \cdot \mathbf{v} \equiv 0$；支援距離場障礙物斜坡投影 $\boldsymbol{\psi}_{\text{constrained}} = \alpha\boldsymbol{\psi} + (1-\alpha)\mathbf{n}(\mathbf{n}\cdot\boldsymbol{\psi})$，讓粒子沿實體邊界自然滑動不穿模。
+2. **Gray-Scott 反應擴散 (`GrayScottReactionDiffusion`)**：採用精確 9 點各向同性拉普拉斯模板（中心 `-1.00`、軸向 `0.20`、對角 `0.05`）與每幀多子步前向歐拉積分，並以 `audio_modulate_fk()` 將頻譜質心與和聲張力平滑映射至 $(F, k)$ 穩定相圖區間。
+3. **音訊分岔奇異吸引子 (`AudioBifurcationAttractor`)**：支援 Lorenz / Aizawa / Thomas / Halvorsen 四種非線性 ODE，直接將低頻與和聲寫入分岔參數重組混沌拓撲。
+4. **粒子生命與相位同步群聚 (`ParticleLifeSwarmalator`)**：融合多物種非對稱吸引矩陣、短程核心排斥與 Swarmalators 相位耦合，透過 `set_attraction_from_chroma()` 使生態聚散與 12 音和聲同步呼吸。
+
+## 4. 即時互動效能與延遲預算基準
+
+- **60 FPS 單幀運算預算 $\le 16.6\text{ ms}$**：涵蓋感測器讀取、音訊分析、物理模擬、深度排序與後製輸出，嚴禁同步 CPU–GPU 記憶體回讀停滯管線。
+- **Motion-to-Photon 端到端延遲 $\le 50\text{ ms}$**：確保現場互動與音畫同步無可感知滯後。

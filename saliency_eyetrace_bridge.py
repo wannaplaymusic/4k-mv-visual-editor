@@ -1,4 +1,5 @@
 import math
+import zlib
 import logging
 from typing import Dict, Any, Tuple, Optional, List
 
@@ -18,76 +19,92 @@ class SaliencyEyeTraceBridge:
     """
 
     @classmethod
-    def estimate_saliency_centroid(
-        cls, 
-        frame_rgb: Optional[np.ndarray] = None, 
-        mock_elements: Optional[List[Dict[str, Any]]] = None,
-        canvas_w: int = 1280, 
-        canvas_h: int = 720
-    ) -> Dict[str, Any]:
+    def compute_frame_saliency(cls, img_rgb: Any) -> Dict[str, Any]:
         """
-        估算畫面的視覺顯著性焦點 (Normalized 0.0 ~ 1.0)
-        若提供 frame_rgb (如 4K 降採樣幀)，使用亮度與邊緣梯度卷積；
-        若為純幾何/模組預測模式，使用素材空間分佈與質量質心。
+        真實像素級視覺顯著性計算 (Pixel-Level Saliency + Saliency BBox)：
+        結合亮度對比、色彩飽和度與 2D 拉普拉斯高頻結構梯度，計算真實視線重心 (cx, cy)
+        與歸一化主體外接框 saliency_bbox [x0, y0, x1, y1]（供 9:16 Shorts 智慧裁切與封面構圖使用）。
         """
-        if frame_rgb is not None and frame_rgb.size > 0:
-            try:
-                # 轉灰階與降採樣至超輕量 64x36 進行向量化極速計算
-                import cv2
-                small = cv2.resize(frame_rgb, (64, 36))
-                if len(small.shape) == 3:
-                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-                else:
-                    gray = small
+        if np is None or img_rgb is None or getattr(img_rgb, "size", 0) == 0:
+            return {
+                "cx": 0.5, "cy": 0.5, "confidence": 0.0,
+                "mode": "pixel_unavailable",
+                "saliency_bbox": [0.25, 0.25, 0.75, 0.75],
+            }
 
-                # 計算梯度幅值以代表高頻細節注意力
-                grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-                grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-                grad_mag = cv2.magnitude(grad_x, grad_y)
+        arr = np.asarray(img_rgb)
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        if arr.shape[2] > 3:
+            arr = arr[:, :, :3]
 
-                # 顯著圖 = 亮度 * (1 + 梯度)
-                saliency = (gray.astype(np.float32) / 255.0) * (1.0 + grad_mag / 255.0)
-                total_mass = np.sum(saliency)
+        # 降採樣至 <= 160px 寬度以確保 < 1ms 實時耗時
+        h, w = arr.shape[:2]
+        stride = max(1, w // 160)
+        small = arr[::stride, ::stride, :].astype(np.float32)
+        if small.max() > 1.5:
+            small = small / 255.0
 
-                if total_mass > 1e-4:
-                    y_indices, x_indices = np.indices(saliency.shape)
-                    cx = float(np.sum(x_indices * saliency) / total_mass) / 64.0
-                    cy = float(np.sum(y_indices * saliency) / total_mass) / 36.0
-                else:
-                    cx, cy = 0.5, 0.5
+        sh, sw = small.shape[:2]
+        luma = 0.2126 * small[:, :, 0] + 0.7152 * small[:, :, 1] + 0.0722 * small[:, :, 2]
+        luma_contrast = np.abs(luma - float(np.mean(luma)))
 
-                return {
-                    "cx": round(float(cx), 4),
-                    "cy": round(float(cy), 4),
-                    "confidence": 0.92,
-                    "mode": "pixel_gradient"
-                }
-            except Exception as e:
-                logger.debug(f"Pixel saliency computation fallback: {e}")
+        # 色彩飽和度
+        max_c = np.max(small, axis=2)
+        min_c = np.min(small, axis=2)
+        sat = (max_c - min_c) / np.maximum(1e-4, max_c)
 
-        # 幾何分佈質心估算 (Heuristic / SAVAP Mock)
-        if mock_elements:
-            total_mass = 0.0
-            sum_x = 0.0
-            sum_y = 0.0
-            for el in mock_elements:
-                pos = el.get("pos", [canvas_w / 2, canvas_h / 2])
-                mass = float(el.get("mass", 10000.0))
-                sum_x += pos[0] * mass
-                sum_y += pos[1] * mass
-                total_mass += mass
-            if total_mass > 0:
-                cx = (sum_x / total_mass) / canvas_w
-                cy = (sum_y / total_mass) / canvas_h
-                return {
-                    "cx": round(float(cx), 4),
-                    "cy": round(float(cy), 4),
-                    "confidence": 0.78,
-                    "mode": "geometric_mass"
-                }
+        # 2D 離散拉普拉斯高頻結構能量
+        lap = np.zeros_like(luma)
+        if sh >= 3 and sw >= 3:
+            lap[1:-1, 1:-1] = np.abs(
+                4.0 * luma[1:-1, 1:-1]
+                - luma[:-2, 1:-1] - luma[2:, 1:-1]
+                - luma[1:-1, :-2] - luma[1:-1, 2:]
+            )
 
-        # 預設黃金分割焦點
-        return {"cx": 0.5, "cy": 0.45, "confidence": 0.5, "mode": "rule_of_thirds"}
+        sal_map = 0.45 * luma_contrast + 0.35 * lap + 0.20 * (sat * luma)
+        total_w = float(np.sum(sal_map))
+        if total_w < 1e-6:
+            return {
+                "cx": 0.5, "cy": 0.5, "confidence": 0.1,
+                "mode": "pixel_flat",
+                "saliency_bbox": [0.25, 0.25, 0.75, 0.75],
+            }
+
+        sx = np.sum(sal_map, axis=0)
+        sy = np.sum(sal_map, axis=1)
+        cx = float(np.dot(np.arange(sw, dtype=np.float32), sx) / (total_w * max(1, sw - 1)))
+        cy = float(np.dot(np.arange(sh, dtype=np.float32), sy) / (total_w * max(1, sh - 1)))
+
+        # 擷取顯著高於背景之焦點區域構成主體 BBox（避免小面積主體被 80% 分位數納入全背景）
+        thresh = max(
+            float(np.percentile(sal_map, 90)),
+            float(np.mean(sal_map)) + 1.5 * float(np.std(sal_map)),
+            1e-5,
+        )
+        ys, xs = np.where(sal_map >= thresh)
+        if len(xs) > 0 and len(ys) > 0:
+            bbox = [
+                round(float(xs.min()) / max(1, sw - 1), 4),
+                round(float(ys.min()) / max(1, sh - 1), 4),
+                round(float(xs.max()) / max(1, sw - 1), 4),
+                round(float(ys.max()) / max(1, sh - 1), 4),
+            ]
+        else:
+            bbox = [max(0.0, round(cx - 0.2, 4)), max(0.0, round(cy - 0.2, 4)),
+                    min(1.0, round(cx + 0.2, 4)), min(1.0, round(cy + 0.2, 4))]
+
+        peak_ratio = float(np.max(sal_map)) / (float(np.mean(sal_map)) + 1e-6)
+        confidence = round(min(0.99, max(0.35, peak_ratio / 8.0)), 3)
+
+        return {
+            "cx": round(float(np.clip(cx, 0.0, 1.0)), 4),
+            "cy": round(float(np.clip(cy, 0.0, 1.0)), 4),
+            "confidence": confidence,
+            "mode": "pixel_saliency_laplacian",
+            "saliency_bbox": bbox,
+        }
 
     @classmethod
     def estimate_module_saliency_centroid(
@@ -95,15 +112,22 @@ class SaliencyEyeTraceBridge:
         module_id: str,
         psychological_state: str = "hypnotic_trance",
         section_index: int = 0,
-        tension: float = 0.5
+        tension: float = 0.5,
+        preview_frame_rgb: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        根據模組形態學關鍵字、心理狀態與黃金分割相空間預測該鏡頭之預期視覺顯著性質心 (cx, cy)
+        若提供真實預覽幀 preview_frame_rgb，優先執行真實像素級顯著性運算；
+        否則退化為根據模組形態學關鍵字與黃金分割相空間的離線預測。
         """
+        if preview_frame_rgb is not None:
+            px_res = cls.compute_frame_saliency(preview_frame_rgb)
+            if px_res.get("confidence", 0.0) >= 0.35:
+                return px_res
         mid_lower = str(module_id or "").lower()
+        mid_crc = zlib.crc32(mid_lower.encode('utf-8'))
         # 1. 中心對稱隧道/旋渦/萬花筒/引力場 -> 強中心匯聚，帶微小動態偏心
         if any(k in mid_lower for k in ("tunnel", "vortex", "mandala", "sphere", "orb", "blackhole", "torus", "radial")):
-            phase = (hash(mid_lower) % 360) * (math.pi / 180.0) + section_index * 1.1
+            phase = (mid_crc % 360) * (math.pi / 180.0) + section_index * 1.1
             r = 0.06 + 0.08 * tension
             return {
                 "cx": round(0.5 + r * math.cos(phase), 4),
@@ -113,7 +137,7 @@ class SaliencyEyeTraceBridge:
             }
         # 2. 地形/水平線/波浪/山脈 -> 視覺重心偏下黃金分割線 (cy ~ 0.618)
         if any(k in mid_lower for k in ("terrain", "wave", "landscape", "horizon", "ocean", "sea", "mountain", "grid")):
-            h_hash = ((hash(mid_lower) >> 4) % 100) / 100.0
+            h_hash = ((mid_crc >> 4) % 100) / 100.0
             cx = 0.35 + 0.30 * h_hash
             cy = 0.58 + 0.08 * math.sin(section_index * 1.7)
             return {
@@ -131,9 +155,10 @@ class SaliencyEyeTraceBridge:
             (0.280, 0.500),
             (0.720, 0.500),
         ]
-        anchor_idx = (abs(hash(f"{mid_lower}_{psychological_state}")) + section_index * 2) % len(golden_anchors)
+        combo_crc = zlib.crc32(f"{mid_lower}_{psychological_state}".encode('utf-8'))
+        anchor_idx = (combo_crc + section_index * 2) % len(golden_anchors)
         base_cx, base_cy = golden_anchors[anchor_idx]
-        jitter_angle = (abs(hash(mid_lower)) % 628) / 100.0
+        jitter_angle = (mid_crc % 628) / 100.0
         spread = 0.04 + 0.12 * tension
         cx = max(0.15, min(0.85, base_cx + spread * math.cos(jitter_angle)))
         cy = max(0.15, min(0.85, base_cy + spread * math.sin(jitter_angle)))
@@ -183,7 +208,6 @@ class SaliencyEyeTraceBridge:
             camera_compensation = [round(-dx * 0.4, 4), round(-dy * 0.4, 4)]
             
             # 根據運動方向推薦轉場風格
-            angle = math.atan2(dy, dx) * (180.0 / math.pi)
             if dist > 0.3:
                 transition_style = "directional_wipe"
             elif dist > 0.15:

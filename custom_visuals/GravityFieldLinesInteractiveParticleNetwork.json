@@ -27,9 +27,10 @@
     "used_in_videos": [
         "Nocturnal Infrastructure.mp4",
         "Soft Collapse.mp4",
-        "Fading Coordinates.mp4"
+        "Fading Coordinates.mp4",
+        "Intersection After Midnight.mp4"
     ],
-    "used_count": 3,
+    "used_count": 4,
     "expressive_profile": {
         "module_id": "GravityFieldLinesInteractiveParticleNetwork.json",
         "primary_psychological_state": "alienation_void",

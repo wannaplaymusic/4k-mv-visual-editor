@@ -13,30 +13,24 @@ YouTube Video Optimizer & Batch Maintenance Tab (PyQt6)
 """
 
 import os
-import sys
 import re
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QTextEdit, QLineEdit, QComboBox, QProgressBar, QCheckBox,
-    QGroupBox, QScrollArea, QFrame, QMessageBox, QSizePolicy, QFileDialog,
-    QTableWidget, QTableWidgetItem, QHeaderView, QRadioButton, QButtonGroup,
-    QDateTimeEdit, QDateEdit, QAbstractItemView, QSpinBox, QSplitter, QTabWidget,
-    QToolButton
+    QGroupBox, QFrame, QMessageBox, QFileDialog,
+    QTableWidget, QTableWidgetItem, QHeaderView,
+    QDateEdit, QAbstractItemView, QSpinBox, QSplitter, QTabWidget
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDate, QUrl
-from PyQt6.QtGui import QFont, QColor, QDesktopServices, QIcon, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices
 
-from youtube_uploader_engine import (
-    YouTubeUploaderEngine,
-    CredentialPoolManager,
-    GOOGLE_API_AVAILABLE
-)
-from youtube_logger import logger, quota_tracker
+from youtube_uploader_engine import YouTubeUploaderEngine
+from youtube_logger import quota_tracker
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +433,7 @@ class YouTubeVideoOptimizerTab(QWidget):
         row1.addWidget(self.chk_cutoff_date)
 
         self.date_cutoff = QDateEdit()
+        self.date_cutoff.wheelEvent = lambda event: event.ignore()
         self.date_cutoff.setDisplayFormat("yyyy-MM-dd")
         self.date_cutoff.setDate(QDate(2026, 9, 1))  # 預設九月以前
         self.date_cutoff.setStyleSheet("""
@@ -477,6 +472,7 @@ class YouTubeVideoOptimizerTab(QWidget):
         row1.addWidget(lbl_views)
 
         self.spin_max_views = QSpinBox()
+        self.spin_max_views.wheelEvent = lambda event: event.ignore()
         self.spin_max_views.setRange(1, 1000000)
         self.spin_max_views.setValue(50)  # 預設 50
         self.spin_max_views.setStyleSheet("""
@@ -646,13 +642,14 @@ class YouTubeVideoOptimizerTab(QWidget):
                 border: 1px solid #21262d;
             }
         """)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(0, 48)   # 選取
+        self.table.setColumnWidth(1, 110)  # 發布日期
+        self.table.setColumnWidth(2, 90)   # 觀看數
+        self.table.setColumnWidth(3, 90)   # 狀態
+        self.table.setColumnWidth(6, 120)  # 新縮圖狀態
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table_layout.addWidget(self.table)
@@ -801,6 +798,27 @@ class YouTubeVideoOptimizerTab(QWidget):
         btn_apply_single.clicked.connect(self._apply_single_image_to_selected)
         m3_layout.addWidget(btn_apply_single)
         self.thumb_mode_tabs.addTab(mode3_widget, "🖼️ 統一主題封面底圖")
+
+        # 模式 4: 花叔三方向門 Anti-Slop 封面生成器 (Swiss / Tarkovsky / Industrial Brutalist)
+        mode4_widget = QWidget()
+        m4_layout = QVBoxLayout(mode4_widget)
+        m4_layout.addWidget(QLabel("依據 8 大高端審美 Skills 自動為勾選影片生成 3 種方向封面與並排比較看板："))
+        m4_h = QHBoxLayout()
+        m4_h.addWidget(QLabel("預設套用方向:"))
+        self.combo_3dir_style = QComboBox()
+        self.combo_3dir_style.addItems([
+            "Direction A // Swiss International Grid (瑞士12欄非對稱網格)",
+            "Direction B // Tarkovsky Cinematic Auteur (塔可夫斯基劇照留白)",
+            "Direction C // Industrial Terminal Brutalist (工業粗野主義遙測)"
+        ])
+        self.combo_3dir_style.setStyleSheet("background: #1f2937; color: #f9fafb; padding: 4px; font-weight: bold;")
+        m4_h.addWidget(self.combo_3dir_style)
+        m4_layout.addLayout(m4_h)
+        btn_gen_3dir = QPushButton("🎨 啟動「三方向門」批次生成高質感封面並開啟比較看板")
+        btn_gen_3dir.setStyleSheet("background: #d97706; color: #090a0d; font-weight: bold; border-radius: 4px; padding: 6px;")
+        btn_gen_3dir.clicked.connect(self._generate_three_direction_covers_for_selected)
+        m4_layout.addWidget(btn_gen_3dir)
+        self.thumb_mode_tabs.addTab(mode4_widget, "🎨 三方向門 Anti-Slop 封面")
 
         t_layout.addWidget(self.thumb_mode_tabs)
 
@@ -1313,6 +1331,62 @@ class YouTubeVideoOptimizerTab(QWidget):
 
         self.log(f"📸 黃金幀擷取完成：共生成 {extracted_count} / {len(indices)} 張高品質封面！")
         QMessageBox.information(self, "擷取完成", f"已成功為 {extracted_count} 部影片生成精彩黃金幀封面！")
+
+    def _generate_three_direction_covers_for_selected(self):
+        """使用 ThreeDirectionCoverGenerator 為選取影片生成三方向門 Anti-Slop 封面"""
+        indices = self._get_selected_video_indices()
+        if not indices:
+            QMessageBox.warning(self, "提示", "請先至少勾選一部影片！")
+            return
+
+        try:
+            from three_direction_cover_generator import ThreeDirectionCoverGenerator
+        except ImportError as e:
+            QMessageBox.critical(self, "錯誤", f"無法載入 ThreeDirectionCoverGenerator: {e}")
+            return
+
+        sel_idx = self.combo_3dir_style.currentIndex()
+        dir_keys = ["swiss_grid", "tarkovsky_auteur", "industrial_brutalist"]
+        chosen_dir_id = dir_keys[sel_idx] if 0 <= sel_idx < len(dir_keys) else "swiss_grid"
+
+        out_root = os.path.join(os.getcwd(), "render_output", "three_direction_covers")
+        os.makedirs(out_root, exist_ok=True)
+
+        last_board_html = None
+        generated_count = 0
+
+        for row in indices:
+            v_item = self.loaded_videos[row]
+            title = v_item.get("title", "UNTITLED 4K MV")
+            existing_bg = v_item.get("new_thumb_path")
+            if not existing_bg or not os.path.exists(existing_bg):
+                existing_bg = None
+
+            suite = ThreeDirectionCoverGenerator.generate_three_directions_suite(
+                track_title=title,
+                output_dir=out_root,
+                bg_image_path=existing_bg,
+                aspect="16:9"
+            )
+            chosen_png = suite["files"].get(chosen_dir_id, suite["default_recommended"])
+            v_item["new_thumb_path"] = chosen_png
+            v_item["direction_board_html"] = suite["direction_board_html"]
+            last_board_html = suite["direction_board_html"]
+
+            item = self.table.item(row, 5)
+            if item:
+                item.setText(Path(chosen_png).name)
+                item.setForeground(QColor("#ffb800"))
+            generated_count += 1
+
+        self.log(f"🎨 三方向門 Anti-Slop 封面生成完成：共為 {generated_count} 部影片產出 3 種美學方案！")
+        if last_board_html and os.path.exists(last_board_html):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(last_board_html))
+        QMessageBox.information(
+            self,
+            "三方向門封面生成完成",
+            f"已為 {generated_count} 部影片生成 Swiss / Tarkovsky / Industrial 三方向封面，並自動開啟三向比較看板！"
+        )
 
     def _apply_batch_thumbnails(self):
         """批次上傳更換影片封面"""

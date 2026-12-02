@@ -155,9 +155,6 @@ def validate_visual_module_eligibility(title, code, custom_html="", tags=None, d
         # 檢測 text() 密集調用且缺乏其他幾何繪圖
         text_calls = len(re.findall(r'\btext\s*\(', code))
         font_calls = len(re.findall(r'\b(textFont|loadFont|textSize|textAlign)\s*\(', code))
-        # 檢測 text() 密集調用且缺乏其他幾何繪圖
-        text_calls = len(re.findall(r'\btext\s*\(', code))
-        font_calls = len(re.findall(r'\b(textFont|loadFont|textSize|textAlign)\s*\(', code))
         if font_calls >= 2 and text_calls >= 6:
             geom_calls = len(re.findall(r'\b(rect|circle|ellipse|vertex|triangle|sphere|box|point|curve|bezier)\s*\(', code))
             if geom_calls < 3:
@@ -646,6 +643,7 @@ class BatchImportWorker(QThread):
                         
                         # 429 限流精確深度退避：等待完整的 60 秒滑動窗口重置，絕不放棄該作品
                         if resp_meta.status_code == 429:
+                            adaptive_penalty = min(5.0, adaptive_penalty + 1.0)
                             if retry < max_retries:
                                 wait_sec = 65.0 + random.uniform(5.0, 15.0) + (retry * 15.0)
                                 self.log.emit(
@@ -669,6 +667,7 @@ class BatchImportWorker(QThread):
                             meta_json = resp_meta.json()
                             resp_code = session.get(api_code_url, timeout=15)
                             if resp_code.status_code == 429:
+                                adaptive_penalty = min(5.0, adaptive_penalty + 1.0)
                                 if retry < max_retries:
                                     wait_sec = 65.0 + random.uniform(5.0, 10.0)
                                     self.log.emit(f"⏳ [代碼端點冷卻] 正在安全冷卻 {wait_sec:.0f} 秒後重新獲取代碼...", True)
@@ -717,6 +716,7 @@ class BatchImportWorker(QThread):
                         else:
                             raise Exception(f"無法存取 OpenProcessing API (HTTP {resp_meta.status_code})")
                     except requests.exceptions.RequestException as req_err:
+                        adaptive_penalty = min(5.0, adaptive_penalty + 1.0)
                         if retry < max_retries:
                             self.log.emit(f"⚠️ 網路請求微抖動 ({req_err})，5 秒後重試...", True)
                             self.msleep(5000)
@@ -943,6 +943,7 @@ class BatchImportWorker(QThread):
                 self.log.emit("🛑 批次收編已被使用者中止。", True)
                 break
             except Exception as e:
+                adaptive_penalty = min(5.0, adaptive_penalty + 1.0)
                 err_detail = traceback.format_exc()
                 self.log.emit(f"  [-] 【收編失敗】「{title}」: {e}", True)
                 self.item_finished.emit(sketch_id, "ERROR", str(e))
@@ -972,24 +973,6 @@ class BatchImportWorker(QThread):
                 self.log.emit(f"⚠️ SENTINEL 鉤子啟動異常: {hook_err}", True)
 
         self.finished.emit(self.failed_list)
-
-    def extract_js_object(self, html, var_name):
-        pattern = rf'var\s+{var_name}\s*=\s*'
-        match = re.search(pattern, html)
-        if not match:
-            return None
-        
-        start_idx = match.end()
-        first_brace_idx = html.find('{', start_idx)
-        if first_brace_idx == -1:
-            return None
-            
-        try:
-            decoder = json.JSONDecoder()
-            _, end_idx = decoder.raw_decode(html[first_brace_idx:])
-            return html[first_brace_idx:first_brace_idx + end_idx]
-        except Exception:
-            return None
 
 
 class RejectReasonDialog(QDialog):
@@ -1503,23 +1486,29 @@ class TestRunDialog(QDialog):
         if not self._watchdog_alive:
             self.next_item()
 
+    def finish_test_run(self):
+        self.timer.stop()
+        self._watchdog_timer.stop()
+        summary = self.logger.finish_session("COMPLETED")
+        summary_dlg = TestRunSummaryDialog(
+            summary,
+            self.logger.get_log_path(),
+            self.logger.get_log_dir(),
+            self
+        )
+        summary_dlg.exec()
+        self.accept()
+
     def start_next_item(self):
         if self.current_idx >= len(self.items):
-            self.timer.stop()
-            summary = self.logger.finish_session("COMPLETED")
-            summary_dlg = TestRunSummaryDialog(
-                summary,
-                self.logger.get_log_path(),
-                self.logger.get_log_dir(),
-                self
-            )
-            summary_dlg.exec()
-            self.accept()
+            self.finish_test_run()
             return
             
         self.current_item = self.items[self.current_idx]
         self.errors = []
         self.countdown = 15
+        self._watchdog_alive = False
+        self._watchdog_timer.start(self.WATCHDOG_TIMEOUT_SEC * 1000)
         self.live_console_edit.clear()
         arrow = "▴" if self.live_console_edit.isVisible() else "▾"
         self.btn_toggle_console.setText(f"💻 即時除錯日誌 (0 個異常) {arrow}")
@@ -1599,6 +1588,7 @@ class TestRunDialog(QDialog):
 
     def keep_current(self):
         self.timer.stop()
+        self._watchdog_timer.stop()
         is_star = self.cb_star.isChecked()
         self.logger.record_action("KEEP", {"is_favorite": is_star})
 
@@ -1618,6 +1608,7 @@ class TestRunDialog(QDialog):
 
     def discard_current(self):
         self.timer.stop()
+        self._watchdog_timer.stop()
         reason_dlg = RejectReasonDialog(self)
         if reason_dlg.exec() != QDialog.DialogCode.Accepted or not reason_dlg.reason:
             self.timer.start(1000)
@@ -1639,17 +1630,24 @@ class TestRunDialog(QDialog):
             if os.path.exists(thumb_path):
                 try: os.remove(thumb_path)
                 except Exception: pass
+            if self.history_mgr:
+                self.history_mgr.remove_imported_item(
+                    filename,
+                    self.batch_id or self.current_item.get("batch_id")
+                )
             
         self.items.pop(self.current_idx)
         self.start_next_item()
 
     def skip_current(self):
         self.timer.stop()
+        self._watchdog_timer.stop()
         self.logger.record_action("SKIP")
         self.next_item()
 
     def rollback_entire_batch(self):
         self.timer.stop()
+        self._watchdog_timer.stop()
         reply = QMessageBox.question(
             self, "確認回溯撤銷",
             "確定要放棄本次收錄並【一鍵回溯撤銷本批次】嗎？\n\n"
@@ -1670,6 +1668,7 @@ class TestRunDialog(QDialog):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self._watchdog_timer.stop()
         if hasattr(self, "logger") and self.logger:
             self.logger.finish_session("USER_CLOSED")
         super().closeEvent(event)

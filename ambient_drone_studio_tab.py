@@ -239,8 +239,6 @@ class AmbientDroneStudioTab(QWidget):
 
         self.module_list_widget = QListWidget()
         self.module_list_widget.itemClicked.connect(self._on_module_item_clicked)
-        self.module_list_widget.itemDoubleClicked.connect(self._on_module_item_clicked)
-        self.module_list_widget.currentItemChanged.connect(self._on_module_current_changed)
         rack_layout.addWidget(self.module_list_widget)
 
         self.lbl_module_info = QLabel("💡 點選模組即可在右側 16:9 沙盒即時預覽")
@@ -504,6 +502,7 @@ class AmbientDroneStudioTab(QWidget):
             self.micro_params = {}
         self.micro_params[key] = value
         # 標記使用者已手動干預微調
+        self.is_ai_auteur_active = False
         if hasattr(self, "chk_autopilot") and self.chk_autopilot.isChecked():
             self.chk_autopilot.setChecked(False) # 轉為手動模式
         self._sync_webgl_uniforms()
@@ -750,6 +749,7 @@ class AmbientDroneStudioTab(QWidget):
         motif_id = self.motif_combo.currentData()
         if not motif_id:
             return
+        self.is_ai_auteur_active = False
             
         # 尋找選中的母題
         selected_m = next((m for m in self.director.CONTEMPLATIVE_MOTIFS if m["id"] == motif_id), None)
@@ -784,6 +784,7 @@ class AmbientDroneStudioTab(QWidget):
         self.lbl_audio_status.setText(f"已就緒: {target_name}")
         self.lbl_audio_status.setStyleSheet("color: #68d391; font-size: 10px;")
 
+        has_signal_receivers = self.receivers(self.moduleSelected) > 0
         self.moduleSelected.emit(target_name, meta)
 
         main_win = self._find_main_window()
@@ -791,15 +792,11 @@ class AmbientDroneStudioTab(QWidget):
             if hasattr(main_win, "checked_presets"):
                 main_win.checked_presets.clear()
                 main_win.checked_presets.add(target_name)
-            if hasattr(main_win, "preview_preset"):
+            if not has_signal_receivers and hasattr(main_win, "preview_preset"):
                 main_win.preview_preset(target_name)
             if hasattr(main_win, "log_to_console"):
                 main_win.log_to_console(f"🫁 [Ambient Studio] 已載入模組「{target_name}」至右側即時沙盒")
             logger.info(f"Loaded ambient module {target_name} into MainWindow preview and checked_presets.")
-
-    def _on_module_current_changed(self, current: Optional[QListWidgetItem], previous: Optional[QListWidgetItem]):
-        if current:
-            self._on_module_item_clicked(current)
 
     def _find_main_window(self):
         p = self.parent()

@@ -2,7 +2,6 @@ import os
 import cv2
 import numpy as np
 from PIL import Image
-from surreal_36_styles import Surreal36MasterMatrix
 
 class SurrealImageProcessor:
     """
@@ -13,13 +12,16 @@ class SurrealImageProcessor:
     """
     def __init__(self, output_base_dir="custom_visuals/assets"):
         self.output_base_dir = output_base_dir
+        self._rembg_session = None
         os.makedirs(self.output_base_dir, exist_ok=True)
 
     def remove_background(self, pil_image: Image.Image) -> Image.Image:
         """AI 去背 (rembg / BiRefNet 搭配 Otsu 閾值 Fallback)"""
         try:
-            from rembg import remove
-            return remove(pil_image)
+            from rembg import remove, new_session
+            if self._rembg_session is None:
+                self._rembg_session = new_session()
+            return remove(pil_image, session=self._rembg_session)
         except Exception:
             cv_img = cv2.cvtColor(np.array(pil_image.convert("RGB")), cv2.COLOR_RGB2BGR)
             gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
@@ -121,15 +123,19 @@ class SurrealImageProcessor:
             styled_rgb[:, ::grid_sz] = [240, 240, 240]
 
         elif "hoch" in style_key or "漢娜" in style_key:
-            # 【漢娜·霍克】報紙半色調蒙太奇
+            # 【漢娜·霍克】報紙半色調蒙太奇 (全向量化極速運算)
             scale = 4
-            small = cv2.resize(gray, (max(1, w // scale), max(1, h // scale)), interpolation=cv2.INTER_LINEAR)
+            sh, sw = max(1, h // scale), max(1, w // scale)
+            small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            radii = (1.0 - small.astype(np.float32) / 255.0) * (scale / 1.4)
+            radii_up = cv2.resize(radii, (w, h), interpolation=cv2.INTER_NEAREST)
+            yy, xx = np.mgrid[0:h, 0:w]
+            dy = (yy % scale) - (scale / 2.0)
+            dx = (xx % scale) - (scale / 2.0)
+            dist_sq = dx * dx + dy * dy
+            dot_mask = (radii_up >= 1.0) & (dist_sq <= radii_up * radii_up)
             styled_rgb = np.ones((h, w, 3), dtype=np.uint8) * 235
-            for r in range(small.shape[0]):
-                for c in range(small.shape[1]):
-                    radius = int((1.0 - small[r, c] / 255.0) * (scale / 1.4))
-                    if radius > 0:
-                        cv2.circle(styled_rgb, (c * scale + scale // 2, r * scale + scale // 2), radius, (20, 20, 25), -1)
+            styled_rgb[dot_mask] = [20, 20, 25]
 
         elif "varo" in style_key or "瓦羅" in style_key:
             # 【瓦羅】神秘煉金術羊皮紙
@@ -358,10 +364,6 @@ class SurrealImageProcessor:
         out_rgba[:, :, 3] = alpha
         return Image.fromarray(out_rgba)
 
-    def decompose_character_puppet(self, pil_image: Image.Image, asset_id: str) -> dict:
-        """肢體關節層級拆解 (相容性接口)"""
-        return self.decompose_puppet(pil_image, asset_id)
-
     def decompose_puppet(self, pil_image: Image.Image, asset_id: str) -> dict:
         """肢體關節層級拆解與資產輸出"""
         asset_folder = os.path.join(self.output_base_dir, asset_id)
@@ -394,17 +396,4 @@ class SurrealImageProcessor:
                 "upper_arm_r": {"file": "upper_arm_r.png", "pivot": [0.1, 0.1]},
                 "forearm_r": {"file": "forearm_r.png", "pivot": [0.5, 0.1]}
             }
-        }
-
-    def process_secondary_element(self, pil_image: Image.Image, asset_id: str, filename: str = "element_b.png") -> dict:
-        """處理次要/陪襯衝突元素 B"""
-        asset_folder = os.path.join(self.output_base_dir, asset_id)
-        os.makedirs(asset_folder, exist_ok=True)
-        cropped = self.tight_crop_alpha(pil_image)
-        file_path = os.path.join(asset_folder, filename)
-        cropped.save(file_path)
-        return {
-            "file": filename,
-            "width": cropped.width,
-            "height": cropped.height
         }

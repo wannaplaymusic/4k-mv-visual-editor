@@ -123,8 +123,8 @@ class HeadlessSampler:
         load_loop.exec()
 
         frames = []
-        # 時序採樣點 (毫秒): 800ms(初態), 2200ms(鋪陳), 3500ms(重拍動態)
-        sample_delays = [800, 1400, 1500]
+        # 4-in-1 時序採樣點 (毫秒): 4 個獨立關鍵幀填滿田字格 4 象限
+        sample_delays = [600, 900, 1100, 1200]
         
         for delay in sample_delays:
             loop = QEventLoop()

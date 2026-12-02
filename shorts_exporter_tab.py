@@ -9,11 +9,10 @@ import numpy as np
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QTextEdit, QLineEdit, QComboBox, QProgressBar, QCheckBox,
-    QGroupBox, QScrollArea, QFrame, QMessageBox, QSizePolicy, QFileDialog,
-    QListWidget, QListWidgetItem
+    QGroupBox, QScrollArea, QMessageBox, QFileDialog,
+    QListWidget
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtCore import QThread, pyqtSignal
 
 from audio_analyzer import AudioBeatDetector
 
@@ -221,30 +220,76 @@ class HighlightAnalyzer:
             metadata = RenderLogParser.parse_render_log(render_log_path)
             
         storyboard = []
+        filter_dynamics = None
         if metadata and "storyboard" in metadata and metadata["storyboard"]:
             storyboard = metadata["storyboard"]
         else:
-            logger.info(f"無有效 storyboard，提取音訊分析: {video_path}")
-            temp_wav = video_path + ".temp.wav"
-            ffmpeg_path = get_ffmpeg_path()
-            cmd = [ffmpeg_path, "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "22050", "-f", "wav", temp_wav]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            
+            base_name = os.path.splitext(os.path.basename(video_path))[0]
             detector = AudioBeatDetector()
-            try:
-                analysis = detector.analyze(temp_wav, genre='Auto (自動偵測)')
-                storyboard = analysis.get("storyboard", [])
-            except Exception as e:
-                logger.error(f"音訊分析失敗: {e}")
+            analysis = None
             
-            if os.path.exists(temp_wav):
-                os.remove(temp_wav)
+            # 優先搜尋全域快取 (避免重複耗時分析)
+            if os.path.exists(detector.cache_dir):
+                for npz_file in os.listdir(detector.cache_dir):
+                    if npz_file.startswith("audio_v10_") and npz_file.endswith(".npz"):
+                        full_npz = os.path.join(detector.cache_dir, npz_file)
+                        try:
+                            c = np.load(full_npz, allow_pickle=True)['result'].item()
+                            c_path = c.get('audio_path', '')
+                            if base_name in os.path.basename(c_path):
+                                analysis = c
+                                logger.info(f"⚡ [Global Cache Hit] 命中既有高保真音訊分析快取: {npz_file}")
+                                break
+                        except Exception:
+                            pass
+                            
+            if analysis:
+                storyboard = analysis.get("storyboard", [])
+                filter_dynamics = analysis.get("filter_dynamics")
+            else:
+                logger.info(f"無有效快取，提取音訊分析: {video_path}")
+                base_temp_wav = os.path.splitext(video_path)[0] + ".temp.wav"
+                temp_wav = video_path + ".temp.wav"
+                if os.path.exists(base_temp_wav):
+                    target_wav = base_temp_wav
+                    cleanup_wav = False
+                elif os.path.exists(temp_wav):
+                    target_wav = temp_wav
+                    cleanup_wav = False
+                else:
+                    target_wav = temp_wav
+                    cleanup_wav = True
+                    ffmpeg_path = get_ffmpeg_path()
+                    cmd = [ffmpeg_path, "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "22050", "-f", "wav", target_wav]
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                
+                try:
+                    if os.path.exists(target_wav) and os.path.getsize(target_wav) > 0:
+                        analysis = detector.analyze(target_wav, genre='Auto (自動偵測)')
+                        storyboard = analysis.get("storyboard", [])
+                        filter_dynamics = analysis.get("filter_dynamics")
+                    else:
+                        logger.error(f"音訊提取失敗或產生空檔案: {target_wav}")
+                except Exception as e:
+                    logger.error(f"音訊分析失敗: {e}")
+                
+                if cleanup_wav and os.path.exists(target_wav):
+                    try:
+                        os.remove(target_wav)
+                    except Exception:
+                        pass
                 
         weights = {
             "Drop": 1.0, "Chorus": 0.9, "Build-up": 0.7, 
             "Verse": 0.4, "Bridge": 0.3, "Intro": 0.1, "Outro": 0.1
         }
         
+        times_arr = None
+        energy_arr = None
+        if filter_dynamics and "times" in filter_dynamics and "total_energy" in filter_dynamics:
+            times_arr = np.array(filter_dynamics["times"])
+            energy_arr = np.array(filter_dynamics["total_energy"])
+
         scored_sections = []
         for sec in storyboard:
             sec_name = sec.get("section", "Verse")
@@ -254,13 +299,32 @@ class HighlightAnalyzer:
             dur = end - start
             
             duration_factor = 1.0 if dur >= 15 else 0.5
-            score = weight * duration_factor
+            
+            climax_start = start
+            peak_energy = 0.0
+            if times_arr is not None and energy_arr is not None and len(times_arr) > 1:
+                mask = (times_arr >= start) & (times_arr <= end)
+                sub_times = times_arr[mask]
+                sub_energy = energy_arr[mask]
+                dt = times_arr[1] - times_arr[0]
+                w_len = int(clip_duration / dt)
+                if len(sub_energy) >= w_len and w_len > 0:
+                    roll_e = np.convolve(sub_energy, np.ones(w_len)/w_len, mode='valid')
+                    best_local_idx = int(np.argmax(roll_e))
+                    climax_start = float(sub_times[best_local_idx])
+                    peak_energy = float(roll_e[best_local_idx])
+                elif len(sub_energy) > 0:
+                    peak_energy = float(np.mean(sub_energy))
+                    climax_start = max(0.0, min(start, float(times_arr[-1]) - clip_duration))
+
+            score = (weight * 0.4 + peak_energy * 0.6) * duration_factor if peak_energy > 0 else weight * duration_factor
             
             scored_sections.append({
-                "start": start,
-                "end": end,
+                "start": climax_start,
+                "end": climax_start + clip_duration,
                 "section": sec_name,
-                "score": score
+                "score": score,
+                "peak_energy": peak_energy
             })
             
         scored_sections.sort(key=lambda x: x["score"], reverse=True)
@@ -272,12 +336,42 @@ class HighlightAnalyzer:
                 
             valid = True
             for sel in selected:
-                if abs(sec["start"] - sel["start"]) < 15.0:
+                if abs(sec["start"] - sel["start"]) < 60.0:
                     valid = False
                     break
             
             if valid:
                 selected.append(sec)
+
+        # 若需要更多片段 (如長曲目或 num_clips > 結構分鏡數)，自能量動態連續波峰中補足
+        if len(selected) < num_clips and times_arr is not None and energy_arr is not None and len(times_arr) > 1:
+            dt = times_arr[1] - times_arr[0]
+            w_len = int(clip_duration / dt)
+            if w_len > 0 and len(energy_arr) >= w_len:
+                roll_e = np.convolve(energy_arr, np.ones(w_len) / w_len, mode='valid')
+                roll_times = times_arr[:len(roll_e)]
+                sorted_roll_idx = np.argsort(roll_e)[::-1]
+                min_sep = 120.0 if float(times_arr[-1]) > 1800 else 60.0
+                for r_idx in sorted_roll_idx:
+                    if len(selected) >= num_clips:
+                        break
+                    t = float(roll_times[r_idx])
+                    if t + clip_duration > times_arr[-1]:
+                        continue
+                    if any(abs(t - s['start']) < min_sep for s in selected):
+                        continue
+                    sec_name = "Bridge"
+                    for sb in storyboard:
+                        if sb.get("start", 0) <= t <= sb.get("end", 0):
+                            sec_name = sb.get("section", "Bridge")
+                            break
+                    selected.append({
+                        "start": round(t, 2),
+                        "end": round(t + clip_duration, 2),
+                        "section": sec_name,
+                        "score": float(roll_e[r_idx]),
+                        "peak_energy": float(roll_e[r_idx])
+                    })
                 
         selected.sort(key=lambda x: x["start"])
         
@@ -334,9 +428,9 @@ class FolderScanWorker(QThread):
                 for file in files:
                     if file.startswith("."):
                         continue
-                    if file.lower().endswith(".mp4"):
+                    if file.lower().endswith((".mp4", ".mov", ".mkv")):
                         # Skip files that are themselves exported shorts (e.g. Song_short_01.mp4)
-                        if re.search(r'_short_\d+\.mp4$', file, re.IGNORECASE):
+                        if re.search(r'_short_\d+\.(mp4|mov|mkv)$', file, re.IGNORECASE):
                             continue
                             
                         video_path = os.path.join(root, file)
@@ -443,11 +537,13 @@ class ShortsExportWorker(QThread):
     export_complete = pyqtSignal(bool)
     single_clip_done = pyqtSignal(str)
 
-    def __init__(self, analysis_results, output_dir):
+    def __init__(self, analysis_results, output_dir, delogo_box=None):
         super().__init__()
         self.analysis_results = analysis_results
         self.output_dir = output_dir
+        self.delogo_box = delogo_box
         self._is_running = True
+        self._ffmpeg_proc = None
 
     def is_valid_mp4(self, file_path):
         """Check if output mp4 exists and is not corrupt/empty (at least 100KB)."""
@@ -522,12 +618,20 @@ class ShortsExportWorker(QThread):
                 pct = int((processed_clips / total_clips) * 100) if total_clips > 0 else 0
                 self.progress_update.emit(f"🎬 正在匯出: {out_name}", pct)
                 
+                vf_filter = "crop='min(iw,ih*9/16):ih:(iw-min(iw,ih*9/16))/2:0',scale=1080:1920"
+                if self.delogo_box:
+                    dx = self.delogo_box.get("x", 110)
+                    dy = self.delogo_box.get("y", 1680)
+                    dw = self.delogo_box.get("w", 790)
+                    dh = self.delogo_box.get("h", 120)
+                    vf_filter += f",delogo=x={dx}:y={dy}:w={dw}:h={dh}"
+
                 cmd = [
                     ffmpeg_path, "-y",
                     "-ss", str(start),
                     "-i", video_path,
                     "-t", str(dur),
-                    "-vf", "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=1080:1920",
+                    "-vf", vf_filter,
                     "-c:v", hw_accel,
                     "-b:v", "8M",
                     "-c:a", "aac",
@@ -536,18 +640,36 @@ class ShortsExportWorker(QThread):
                 ]
                 
                 try:
-                    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300)
-                    if res.returncode == 0 and self.is_valid_mp4(temp_out_path):
+                    self._ffmpeg_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    _, stderr_bytes = self._ffmpeg_proc.communicate(timeout=300)
+                    ret_code = self._ffmpeg_proc.returncode
+                    self._ffmpeg_proc = None
+                    if not self._is_running:
+                        if os.path.exists(temp_out_path):
+                            try:
+                                os.remove(temp_out_path)
+                            except Exception:
+                                pass
+                        break
+                    if ret_code == 0 and self.is_valid_mp4(temp_out_path):
                         os.replace(temp_out_path, out_path)
                         processed_clips += 1
                         self.single_clip_done.emit(out_name)
                     else:
-                        err_tail = (res.stderr or "").strip().splitlines()[-3:] if res.stderr else []
+                        stderr_str = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
+                        err_tail = stderr_str.strip().splitlines()[-3:] if stderr_str else []
                         err_detail = " | ".join(err_tail)
                         logger.error(f"FFmpeg 匯出失敗或檔案損毀: {out_name} (錯誤: {err_detail})")
                         if os.path.exists(temp_out_path):
                             os.remove(temp_out_path)
                 except subprocess.TimeoutExpired:
+                    if self._ffmpeg_proc:
+                        try:
+                            self._ffmpeg_proc.kill()
+                            self._ffmpeg_proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                        self._ffmpeg_proc = None
                     logger.error(f"FFmpeg 匯出超時 (超過 300 秒): {out_name}")
                     if os.path.exists(temp_out_path):
                         try:
@@ -555,6 +677,7 @@ class ShortsExportWorker(QThread):
                         except Exception:
                             pass
                 except Exception as e:
+                    self._ffmpeg_proc = None
                     logger.error(f"FFmpeg 錯誤 {out_name}: {e}")
                     if os.path.exists(temp_out_path):
                         try:
@@ -573,6 +696,16 @@ class ShortsExportWorker(QThread):
 
     def stop(self):
         self._is_running = False
+        proc = self._ffmpeg_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def generate_shorts_social_text(self, track_name, clips, output_dir, metadata=None):
         text_path = os.path.join(output_dir, f"{track_name}_shorts_social.txt")
@@ -859,7 +992,7 @@ class ShortsExporterTab(QWidget):
         
         config_layout.addWidget(QLabel("每首擷取數量:"))
         self.clips_combo = QComboBox()
-        self.clips_combo.addItems(["1", "2", "3", "4", "5"])
+        self.clips_combo.addItems(["1", "2", "3", "4", "5", "6", "8", "10", "12"])
         self.clips_combo.setCurrentText("3")
         self.clips_combo.setStyleSheet("background-color: #18181b; border: 1px solid #27272a; padding: 4px;")
         config_layout.addWidget(self.clips_combo)
@@ -874,26 +1007,31 @@ class ShortsExporterTab(QWidget):
         # Section 4: Action Buttons
         btn_layout = QHBoxLayout()
         
-        self.btn_scan = QPushButton("🔍 掃描資料夾")
-        self.btn_scan.setStyleSheet("background-color: #10b981; color: white; padding: 8px; border-radius: 4px; font-weight: bold;")
+        self.btn_scan = QPushButton("掃描資料夾")
+        self.btn_scan.setStyleSheet("background-color: #0f1117; color: #00e676; border: 1px solid #00e676; padding: 8px 12px; border-radius: 2px; font-weight: 600;")
         self.btn_scan.clicked.connect(self.start_scan)
         
-        self.btn_analyze = QPushButton("🤖 AI 分析高潮段")
-        self.btn_analyze.setStyleSheet("background-color: #a855f7; color: white; padding: 8px; border-radius: 4px; font-weight: bold;")
+        self.btn_analyze = QPushButton("AI 分析高潮段")
+        self.btn_analyze.setStyleSheet("background-color: #141720; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.22); padding: 8px 12px; border-radius: 2px; font-weight: 600;")
         self.btn_analyze.clicked.connect(self.start_analysis)
         
-        self.btn_export = QPushButton("🚀 批量匯出 Shorts")
-        self.btn_export.setStyleSheet("background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #a855f7, stop:1 #c084fc); color: white; padding: 8px; border-radius: 4px; font-weight: bold;")
+        self.btn_export = QPushButton("批量匯出 Shorts")
+        self.btn_export.setStyleSheet("background-color: #ffb800; color: #090a0d; border: 1px solid #ffb800; padding: 8px 12px; border-radius: 2px; font-weight: 700;")
         self.btn_export.clicked.connect(self.start_export)
+
+        self.btn_gen_3dir_shorts = QPushButton("9:16 三方向封面")
+        self.btn_gen_3dir_shorts.setStyleSheet("background-color: #141720; color: #ffb800; border: 1px solid #ffb800; padding: 8px 12px; border-radius: 2px; font-weight: 600;")
+        self.btn_gen_3dir_shorts.clicked.connect(self.generate_shorts_three_direction_covers)
         
-        self.btn_stop = QPushButton("⏹️ 中止")
-        self.btn_stop.setStyleSheet("background-color: #ef4444; color: white; padding: 8px; border-radius: 4px; font-weight: bold;")
+        self.btn_stop = QPushButton("中止")
+        self.btn_stop.setStyleSheet("background-color: #2b1114; color: #ff3b30; border: 1px solid #ff3b30; padding: 8px 12px; border-radius: 2px; font-weight: 600;")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_all)
         
         btn_layout.addWidget(self.btn_scan)
         btn_layout.addWidget(self.btn_analyze)
         btn_layout.addWidget(self.btn_export)
+        btn_layout.addWidget(self.btn_gen_3dir_shorts)
         btn_layout.addWidget(self.btn_stop)
         
         layout.addLayout(btn_layout)
@@ -908,8 +1046,8 @@ class ShortsExporterTab(QWidget):
         # Section 6: Progress
         self.progress_bar = QProgressBar()
         self.progress_bar.setStyleSheet("""
-            QProgressBar { border: 1px solid #27272a; border-radius: 4px; text-align: center; }
-            QProgressBar::chunk { background-color: #a855f7; width: 10px; }
+            QProgressBar { background-color: #090a0d; border: 1px solid rgba(255,255,255,0.14); border-radius: 2px; text-align: center; color: #f2f4f8; }
+            QProgressBar::chunk { background-color: #ffb800; width: 10px; }
         """)
         self.progress_label = QLabel("準備就緒")
         layout.addWidget(self.progress_bar)
@@ -1150,3 +1288,39 @@ class ShortsExporterTab(QWidget):
         
         self.log_to_console("🛑 操作已由使用者中止（已儲存斷點進度，下次重啟/點擊將自動續傳）。")
         self.progress_label.setText("已中止（進度已保存）")
+
+    def generate_shorts_three_direction_covers(self):
+        """為當前選取或掃描到的曲目生成 9:16 垂直 Shorts 三方向門 Anti-Slop 封面"""
+        try:
+            from three_direction_cover_generator import ThreeDirectionCoverGenerator
+            from PyQt6.QtGui import QDesktopServices
+            from PyQt6.QtCore import QUrl
+        except ImportError as e:
+            QMessageBox.critical(self, "錯誤", f"無法載入封面生成模組: {e}")
+            return
+
+        selected_items = self.file_list.selectedItems()
+        if selected_items:
+            track_title = selected_items[0].text().split(" [")[0].strip()
+        elif self.file_list.count() > 0:
+            track_title = self.file_list.item(0).text().split(" [")[0].strip()
+        else:
+            track_title = "SAVAP 4K SHORTS MASTER"
+
+        out_dir = self.out_folder_input.text().strip() or os.path.join(os.getcwd(), "render_output", "shorts_covers")
+        os.makedirs(out_dir, exist_ok=True)
+
+        suite = ThreeDirectionCoverGenerator.generate_three_directions_suite(
+            track_title=track_title,
+            output_dir=out_dir,
+            subtitle="9:16 VERTICAL SHORTS // 4K UHD SOURCE",
+            aspect="9:16"
+        )
+        self.log_to_console(f"已生成 9:16 Shorts 三方向門封面 ({track_title}): {suite['direction_board_html']}")
+        if os.path.exists(suite["direction_board_html"]):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(suite["direction_board_html"]))
+        QMessageBox.information(
+            self,
+            "9:16 三方向門生成完成",
+            f"已為「{track_title}」產出 Swiss / Tarkovsky / Industrial 三款 1080×1920 垂直封面！"
+        )

@@ -226,7 +226,7 @@ function draw() {{
     stroke(h, s, b, Math.max(20, trailAlpha));
     vertex(px, py, pz);
   }}
-  glEndShape = endShape();
+  endShape();
 }}
 """
         return code

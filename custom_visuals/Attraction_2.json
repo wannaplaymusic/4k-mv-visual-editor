@@ -60,8 +60,9 @@
     },
     "is_new_semantic_ingested": true,
     "used_in_videos": [
-        "Weight of Reverb.mp4"
+        "Weight of Reverb.mp4",
+        "Intersection After Midnight.mp4"
     ],
-    "used_count": 1,
+    "used_count": 2,
     "is_starred": false
 }

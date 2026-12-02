@@ -1,6 +1,5 @@
 import math
 import random
-from PIL import Image
 
 class MultiElementSceneOrchestrator:
     """

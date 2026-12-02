@@ -29,8 +29,11 @@ class SOTACompositionOptimizer:
             return (0.35, 0.45)
         
         c = max(contours, key=cv2.contourArea)
-        hull = cv2.convexHull(c, returnPoints=False)
-        defects = cv2.convexityDefects(c, hull)
+        try:
+            hull = cv2.convexHull(c, returnPoints=False)
+            defects = cv2.convexityDefects(c, hull)
+        except cv2.error:
+            return []
 
         if defects is not None and len(defects) > 0:
             # 挑選最深的一個凹陷點 (Furthest defect point in concave pocket)
@@ -75,7 +78,9 @@ class SOTACompositionOptimizer:
         # 1. 核心焦點主體 (Hero)
         hero = analyzed[0]
         hero_pos = np.array([self.cw * 0.5, self.ch * 0.56])
-        cavity_norm = self.find_sdf_interlock_cavity(hero["img"])
+        cavity_res = self.find_sdf_interlock_cavity(hero["img"])
+        cavity_norm = cavity_res if (isinstance(cavity_res, (tuple, list)) and len(cavity_res) == 2) else (0.35, 0.45)
+        cavities = [cavity_norm] if (isinstance(cavity_res, (tuple, list)) and len(cavity_res) == 2) else []
 
         placed_elements.append({
             "id": hero["id"],
@@ -102,6 +107,17 @@ class SOTACompositionOptimizer:
             # 轉換格式進行力矩尋優
             opt_input = [{"id": a["id"], "image": a["img"], "keyword": a.get("keyword", "")} for a in analyzed]
             balanced_res = engine.generate_balanced_layout(opt_input)
+            if cavities and len(balanced_res) > 1:
+                cav_x, cav_y = cavities[0]
+                h_pos = balanced_res[0]["pos"]
+                socket_x = float(np.clip(h_pos[0] + (cav_x - 0.5) * hero["w"], 100, self.cw - 100))
+                socket_y = float(np.clip(h_pos[1] + (cav_y - 0.5) * hero["h"], 80, self.ch - 80))
+                balanced_res[1]["pos"] = [
+                    float(0.65 * balanced_res[1]["pos"][0] + 0.35 * socket_x),
+                    float(0.65 * balanced_res[1]["pos"][1] + 0.35 * socket_y)
+                ]
+                balanced_res[1]["role"] = "interlocked_cavity"
+                balanced_res = engine.balance_scene_torque(balanced_res)
             
             # 使用 SAVAP 全局佈局結果替換
             placed_elements = []

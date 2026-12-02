@@ -282,3 +282,12 @@ class ProceduralPaletteGenerator:
 ## 6. Common Mistakes
 1.  **過渡運算時的尺寸不匹配錯誤**：當 `pilA` 與 `pilB` 解析度尺寸不同時，若直接套用 NumPy 運算會引發 shape broadcast 崩潰。**必須**在進入過渡前呼叫自動尺寸適配 resize。
 2.  **忽略光敏安全上限**：在移植到其他平台的 `glitch` 實作時，容易忽略水平偏移像素上限。在移植時，**必須**將分色抖動限制在 10px 以內，且禁止全螢幕連續黑白頻閃，以維護觀影安全。
+
+
+## 4. 雙尺度導演支點分派與中斷驅動轉場 (`DirectorPivotDispatcher`)
+
+為避免所有音訊特徵同時驅動畫面導致同質化抽搐，導演系統應區分「微觀連續物理調變」與「宏觀狀態轉場支點（對標 UE5 StateTree 中斷驅動轉場與 Fosfora `--signal` 86 Hz OSC）」：
+- **無鼓點和聲轉場 (`HCDF_CHORD_PIVOT`)**：當 6D Tonnetz HCDF 超過閾值，於零振幅起伏下推進下一個敘事狀態。
+- **粗糙度失穩 (`ROUGHNESS_INSTABILITY`)**：Plomp-Levelt 粗糙度超標時，將流體從層流推向高捲曲湍流並切換高壓迫光影色溫。
+- **非諧波碎裂 (`INHARMONIC_FRACTURE`)**：Inharmonicity 升高時，切換至高反射破碎玻璃／晶格鍵結斷裂態。
+- **結構新奇度邊界 (`NOVELTY_BOUNDARY_RESET`)**：節拍同步 Foote SSM 新奇度峰值或 Build-up/Drop 預測瞬間，釋放場域邊界約束並重置吸引子分岔參數；同時以 RQA 熵值動態決定視覺 Feedback 遺忘率。

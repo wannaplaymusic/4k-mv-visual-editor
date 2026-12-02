@@ -109,4 +109,21 @@ currentScale += (targetScale - currentScale) * 0.15; // 平滑平流緩動
 - [ ] 畫面邊緣是否有防黑屏/防切邊與適當的畫面留白？
 - [ ] 是否已載入後處理與疊加層？
 - [ ] 是否符合當前曲式段落 (Intro/Verse/Chorus/Bridge) 的導演調度強弱？
+- [ ] 色彩漸層與混合是否在線性空間 / Oklab 執行（避免 sRGB/HSV 藍白偏紫與明度突變）？
+- [ ] HDR 輸出至 8-bit 顯示介面／編碼器前，是否套用 AgX / Khronos PBR Neutral 色調映射與 STBN 時空藍雜訊抖動？
+
+---
+
+## 7. 形態動力學與現代線性色彩／色調映射／STBN 輸出管線 (`color_pipeline_sota.py`)
+
+1. **形態動力學跨模態設計準則**：
+   - 連續平滑軌跡在跨模態一致性評分中顯著優於尖銳折角或散射邊緣。
+   - 低通濾波「低—高—低」循環開合的顆粒感持續音，應映射為封閉且對稱的浮現／沉沒動態（`u_symmetry`）；低頻多音簇單向收束至高頻單音，則映射為「由粗轉細」或彈簧拉扯形變（`u_convergence`）。
+2. **色調映射運算子選型（`color_pipeline_sota.py`）**：
+   - **`tonemap_agx`（預設推薦）**：Blender 4.0 標準，高動態壓縮下忠實保留材質基礎色相與後期調色餘地。
+   - **`tonemap_khronos_pbr_neutral`**：TouchDesigner Soleil 0.3.0 預設標準，利於跨 DCC 色彩對齊。
+   - **`tonemap_aces_hill` / `tonemap_aces_narkowicz`**：強張力電影感（Hill 版高光寫實略去飽和，Narkowicz 版極亮處易過飽和）。
+3. **STBN 時空藍雜訊抖動（防 8-bit 暗場色階斷層）**：
+   - 16-bit HDR 轉 8-bit sRGB 時，OETF 編碼會使實際可用階數縮減約 14%（僅約 220 階），暗霧與微光處極易產生 Banding。
+   - 務必於最終寫入 8-bit 前使用 `apply_hdr_to_srgb8_pipeline(..., enable_stbn=True)` 施加基於 Martin Roberts **R2 低差異序列**逐幀偏移之三角分佈 STBN 藍雜訊抖動。
 

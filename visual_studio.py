@@ -14,21 +14,19 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QSlider, QCheckBox, QSplitter,
     QStackedWidget, QTextEdit, QPlainTextEdit, QFrame, QFileDialog,
-    QMessageBox, QScrollArea, QGroupBox, QComboBox, QProgressBar
+    QMessageBox, QScrollArea, QGroupBox
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings, QWebEngineProfile
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal, pyqtSlot, QRect, QSize
-from PyQt6.QtGui import QColor, QFont, QPainter, QTextFormat, QTextCursor, QIcon
+from PyQt6.QtCore import Qt, QTimer, QUrl, QRect, QSize
+from PyQt6.QtGui import QColor, QPainter, QTextFormat
 
 # 載入核心模組
 from visual_studio_core import (
     ASTParamEngine, ScenarioMaestro, CreationWizard,
     VirtualAudioDeck, ShaderRackBridge, QCValidator,
-    MaestroAcousticMirror, MaestroTasteProfiler,
-    MaestroMetaphorAlchemist, MaestroVisionDecompiler,
-    MaestroAmbientMuse,
-    BaseVisualEngine, EngineMetadata, EngineRegistry, get_engine_registry
+    MaestroAcousticMirror, MaestroMetaphorAlchemist,
+    get_engine_registry
 )
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s")
@@ -196,14 +194,14 @@ class VisualStudioMainWindow(QMainWindow):
         self.setMinimumSize(1180, 720)
 
         self.setStyleSheet("""
-            QMainWindow { background-color: #09090b; color: #f4f4f5; }
-            QLabel { color: #e4e4e7; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-            QLineEdit { background-color: #18181b; color: #f4f4f5; border: 1px solid #27272a; border-radius: 6px; padding: 6px 12px; font-size: 13px; }
-            QSlider::groove:horizontal { border: 1px solid #27272a; height: 6px; background: #18181b; border-radius: 3px; }
-            QSlider::handle:horizontal { background: #a855f7; border: 1px solid #c084fc; width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; }
-            QPushButton { background-color: #18181b; color: #f4f4f5; border: 1px solid #27272a; border-radius: 6px; padding: 7px 14px; font-weight: bold; font-size: 12px; }
-            QPushButton:hover { background-color: #27272a; border-color: #3f3f46; }
-            QGroupBox { border: 1px solid #27272a; border-radius: 8px; margin-top: 10px; font-size: 12px; font-weight: bold; color: #a1a1aa; padding-top: 14px; }
+            QMainWindow { background-color: #090a0d; color: #f2f4f8; }
+            QLabel { color: #e2e8f0; font-family: "Geist", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang TC", sans-serif; }
+            QLineEdit { background-color: #0f1117; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.14); border-radius: 2px; padding: 6px 10px; font-size: 13px; }
+            QSlider::groove:horizontal { border: 1px solid rgba(255,255,255,0.12); height: 4px; background: #141720; border-radius: 0px; }
+            QSlider::handle:horizontal { background: #ffb800; border: 1px solid #ffb800; width: 12px; height: 12px; margin: -4px 0; border-radius: 2px; }
+            QPushButton { background-color: #0f1117; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.16); border-radius: 2px; padding: 7px 14px; font-weight: 600; font-size: 12px; }
+            QPushButton:hover { background-color: #141720; border-color: rgba(255,255,255,0.32); }
+            QGroupBox { border: 1px solid rgba(255,255,255,0.12); border-radius: 2px; margin-top: 10px; font-size: 12px; font-weight: 600; color: #8b949e; padding-top: 14px; }
             QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; padding: 0 6px; }
             QScrollArea { border: none; background: transparent; }
         """)
@@ -244,8 +242,8 @@ class VisualStudioMainWindow(QMainWindow):
 
     def _create_top_header(self):
         bar = QHBoxLayout()
-        logo_label = QLabel("🚀 <b>VisualStudio Pro</b> <span style='color:#a855f7;'>v2.0 Neural Maestro</span>")
-        logo_label.setStyleSheet("font-size: 15px; font-weight: bold;")
+        logo_label = QLabel("<b>VISUALSTUDIO PRO</b> <span style='color:#ffb800;'>// 4K NEURAL WORKSTATION</span>")
+        logo_label.setStyleSheet("font-size: 14px; font-weight: 700; letter-spacing: 0.5px;")
         bar.addWidget(logo_label)
 
         bar.addSpacing(12)
@@ -254,9 +252,9 @@ class VisualStudioMainWindow(QMainWindow):
         capsule_frame = QFrame()
         capsule_frame.setStyleSheet("""
             QFrame {
-                background-color: #121316;
-                border: 1px solid #27272a;
-                border-radius: 8px;
+                background-color: #0f1117;
+                border: 1px solid rgba(255,255,255,0.14);
+                border-radius: 2px;
                 padding: 2px 4px;
             }
         """)
@@ -266,15 +264,15 @@ class VisualStudioMainWindow(QMainWindow):
 
         engines = self.engine_registry.list_engines()
         for meta in engines:
-            btn = QPushButton(f"{meta.icon} {meta.name.split(' (')[0]}")
+            btn = QPushButton(f"{meta.name.split(' (')[0]}")
             btn.setCheckable(True)
             btn.setFixedHeight(28)
             is_active = (meta.id == self.current_engine_id)
             btn.setChecked(is_active)
             if is_active:
-                btn.setStyleSheet("background-color: #7e22ce; border: 1px solid #c084fc; color: #ffffff; font-weight: bold; border-radius: 5px; padding: 2px 10px; font-size: 11px;")
+                btn.setStyleSheet("background-color: #ffb800; border: 1px solid #ffb800; color: #090a0d; font-weight: 700; border-radius: 2px; padding: 2px 10px; font-size: 11px;")
             else:
-                btn.setStyleSheet("background-color: #18181b; border: 1px solid #27272a; color: #a1a1aa; border-radius: 5px; padding: 2px 10px; font-size: 11px;")
+                btn.setStyleSheet("background-color: #090a0d; border: 1px solid rgba(255,255,255,0.12); color: #8b949e; border-radius: 2px; padding: 2px 10px; font-size: 11px;")
             btn.clicked.connect(lambda _, eid=meta.id: self.switch_engine(eid))
             capsule_layout.addWidget(btn)
             self.engine_buttons[meta.id] = btn
@@ -283,27 +281,27 @@ class VisualStudioMainWindow(QMainWindow):
         bar.addSpacing(10)
 
         # 雙軌切換按鈕
-        self.btn_mode_wizard = QPushButton("🧚 視界引導精靈")
-        self.btn_mode_wizard.setStyleSheet("background-color: #581c87; border-color: #7e22ce; color: #f3e8ff;")
+        self.btn_mode_wizard = QPushButton("視界引導精靈")
+        self.btn_mode_wizard.setStyleSheet("background-color: #141720; border: 1px solid #ffb800; color: #ffb800;")
         self.btn_mode_wizard.clicked.connect(lambda: self.switch_mode("wizard"))
         bar.addWidget(self.btn_mode_wizard)
 
-        self.btn_mode_pro = QPushButton("🎛️ 專家代碼台")
-        self.btn_mode_pro.setStyleSheet("background-color: #18181b; color: #f4f4f5;")
+        self.btn_mode_pro = QPushButton("專家代碼台")
+        self.btn_mode_pro.setStyleSheet("background-color: #0f1117; color: #f2f4f8;")
         self.btn_mode_pro.clicked.connect(lambda: self.switch_mode("pro"))
         bar.addWidget(self.btn_mode_pro)
 
         bar.addSpacing(10)
 
         # 靈感老虎機
-        btn_slot = QPushButton("🎲 靈感老虎機")
-        btn_slot.setStyleSheet("background-color: #1e1b4b; border-color: #3730a3; color: #c7d2fe;")
+        btn_slot = QPushButton("靈感抽籤")
+        btn_slot.setStyleSheet("background-color: #141720; border: 1px solid rgba(255,255,255,0.20); color: #f2f4f8;")
         btn_slot.clicked.connect(self.spin_slot_and_init)
         bar.addWidget(btn_slot)
 
         # 視覺參考圖多模態逆向解構按鈕
-        btn_image_decompile = QPushButton("🖼️ 圖片逆向")
-        btn_image_decompile.setStyleSheet("background-color: #312e81; border-color: #4338ca; color: #e0e7ff;")
+        btn_image_decompile = QPushButton("圖片逆向")
+        btn_image_decompile.setStyleSheet("background-color: #141720; border: 1px solid rgba(255,255,255,0.20); color: #f2f4f8;")
         btn_image_decompile.clicked.connect(self.decompile_image_dialog)
         bar.addWidget(btn_image_decompile)
 
@@ -318,13 +316,13 @@ class VisualStudioMainWindow(QMainWindow):
         bar.addStretch()
 
         # 刷新編譯
-        btn_compile = QPushButton("⚡ 熱重載 (F5)")
+        btn_compile = QPushButton("熱重載 (F5)")
         btn_compile.clicked.connect(self.recompile_current_code)
         bar.addWidget(btn_compile)
 
         # 一鍵驗收收編入庫
-        btn_publish = QPushButton("💾 【一鍵驗證並收編入庫】")
-        btn_publish.setStyleSheet("background-color: #065f46; border-color: #059669; color: #ecfdf5;")
+        btn_publish = QPushButton("一鍵驗證並收編入庫")
+        btn_publish.setStyleSheet("background-color: #00e676; border: 1px solid #00e676; color: #090a0d; font-weight: 700;")
         btn_publish.clicked.connect(self.publish_module_to_library)
         bar.addWidget(btn_publish)
 
@@ -542,11 +540,14 @@ class VisualStudioMainWindow(QMainWindow):
             aggression=self.semantic_steer["aggression"],
             depth=self.semantic_steer["depth"]
         )
-        # 熱修補關鍵變數
+        # 熱修補關鍵變數 (兼容 Wizard 舊變數與 Studio Rack 三大引擎變數)
         js = f"""(function() {{
             if (typeof noiseScale !== 'undefined') noiseScale = {mods['noise_frequency']};
             if (typeof bassPower !== 'undefined') bassPower = {mods['bass_power_multiplier']};
             if (typeof zoomLevel !== 'undefined') zoomLevel = {mods['camera_zoom']};
+            if (typeof chaosIntensity !== 'undefined') chaosIntensity = {max(0.1, min(3.0, mods['noise_frequency'] * 1.5))};
+            if (typeof audioReactivity !== 'undefined') audioReactivity = {mods['bass_power_multiplier']};
+            if (typeof scaleFactor !== 'undefined') scaleFactor = {mods['camera_zoom']};
         }})();"""
         self.web_view.page().runJavaScript(js)
 
@@ -673,14 +674,16 @@ class VisualStudioMainWindow(QMainWindow):
         if not engine:
             return
 
+        current_ast = {p["name"]: p["value"] for p in ASTParamEngine.parse_params(self.current_code)}
         if params.get("__action__") == "mutate":
             # 遺傳變異當前 AST 參數
-            current_ast = {p["name"]: p["value"] for p in ASTParamEngine.parse_params(self.current_code)}
             mutated = engine.mutate(current_ast, strength=params.get("strength", 0.3))
             self.current_code = engine.generate_code(mutated)
             self.recompile_current_code()
         else:
-            self.current_code = engine.generate_code(params)
+            merged = dict(current_ast)
+            merged.update(params)
+            self.current_code = engine.generate_code(merged)
             self.recompile_current_code()
 
     # ==================== 模式與視圖切換 ====================
@@ -1023,6 +1026,12 @@ class VisualStudioMainWindow(QMainWindow):
         try:
             with open(save_path, "w", encoding="utf-8") as f:
                 json.dump(module_dict, f, indent=4, ensure_ascii=False)
+
+            try:
+                from semantic_ingestion.hooks import trigger_semantic_ingestion
+                trigger_semantic_ingestion([name], background=True, priority="high")
+            except Exception:
+                pass
 
             # 記錄創作者審美口味學習 (Taste Profiling)
             topo_id = self.wizard.session_data.get("topology", "lorenz_attractor")

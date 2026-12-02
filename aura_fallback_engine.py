@@ -58,10 +58,6 @@ class AuraFallbackEngine:
 
         # 狀態快取與物理時間步
         self.last_t = 0.0
-        self.active_mode_index = 0
-        self.crossfade_alpha = 0.0
-        self.transition_speed = 6.67  # ~0.15 秒完成漸變 (1 / 0.15 = 6.67)
-        self.last_clean_frame = None
 
         # 內部仿真網格 (微縮加速，雙線性放大至 4K)
         self.sim_w = 480
@@ -353,7 +349,6 @@ class AuraFallbackEngine:
         # 4. 繪製微型科技感遙測 HUD (Kinetic Telemetry Micro-HUD)
         self._overlay_kinetic_hud(pil_img, t, beat_energy, sub_bass, bpm, section_name, current_mode)
 
-        self.last_clean_frame = pil_img
         return pil_img
 
     def _overlay_kinetic_hud(
@@ -409,33 +404,3 @@ class AuraFallbackEngine:
 
         except Exception as e:
             logger.debug(f"HUD overlay failed: {e}")
-
-    # -------------------------------------------------------------
-    # 0.15 秒平滑混融過渡門控 (Smooth Crossfade Gate)
-    # -------------------------------------------------------------
-    def crossfade_blend(self, faulty_or_black_frame: Image.Image, dt: float, emergency_trigger: bool, **render_kwargs) -> Image.Image:
-        """
-        雙向無縫平滑混融：
-        - 當 emergency_trigger 為 True 時：crossfade_alpha 在 0.15s 內平滑升至 1.0 (進入保底)
-        - 當 emergency_trigger 為 False 時：crossfade_alpha 在 0.15s 內平滑降至 0.0 (退回主畫面)
-        """
-        if emergency_trigger:
-            self.crossfade_alpha = min(1.0, self.crossfade_alpha + dt * self.transition_speed)
-        else:
-            self.crossfade_alpha = max(0.0, self.crossfade_alpha - dt * self.transition_speed)
-
-        if self.crossfade_alpha <= 0.001:
-            return faulty_or_black_frame
-
-        w, h = faulty_or_black_frame.size
-        fallback_frame = self.render(target_w=w, target_h=h, **render_kwargs)
-
-        if self.crossfade_alpha >= 0.999:
-            return fallback_frame
-
-        # Cosine 平滑插值
-        smooth_alpha = 0.5 - 0.5 * math.cos(self.crossfade_alpha * math.pi)
-        try:
-            return Image.blend(faulty_or_black_frame, fallback_frame, smooth_alpha)
-        except Exception:
-            return fallback_frame

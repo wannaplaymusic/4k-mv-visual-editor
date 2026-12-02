@@ -191,34 +191,3 @@ Respond ONLY with valid JSON:
                 "color3": [0.05, 0.92, 0.85],
                 "color4": [0.98, 0.95, 0.98]
             }
-
-    def generate_director_tags(self, config_data: Dict[str, Any]) -> Dict[str, Any]:
-        """ 為像素模組生成 Visual DNA 與曲式章節適合度評分 """
-        style_idx = config_data.get("style_idx", 2)
-        pal_idx = config_data.get("palette_idx", 0)
-        gain = config_data.get("audio_gain", 1.0)
-
-        scores = {"intro": 0.5, "verse": 0.6, "buildup": 0.7, "drop": 0.8, "outro": 0.5}
-        
-        if style_idx in [8, 9, 10, 12]:
-            scores["drop"] = 0.95
-            scores["buildup"] = 0.85
-            scores["intro"] = 0.3
-        elif style_idx in [1, 2, 4, 5]:
-            scores["verse"] = 0.9
-            scores["intro"] = 0.7
-            scores["outro"] = 0.7
-        elif style_idx in [6, 14, 3]:
-            scores["intro"] = 0.85
-            scores["outro"] = 0.8
-
-        dna = {
-            "geometry": {"type": "pixel_shader", "topology": f"StyleMode_{style_idx}"},
-            "audio_binding": {
-                "bass": {"target": "grid_distortion", "multiplier": gain},
-                "mid": {"target": "dither_threshold", "multiplier": gain},
-                "high": {"target": "chromatic_glitch", "multiplier": gain}
-            },
-            "section_fitness": scores
-        }
-        return dna

@@ -71,6 +71,14 @@ inspect_endpoints.py
 audit_batch_*.py
 execute_quarantine_*.py
 
+# Runtime QC / preview outputs
+inspect_review/
+qc_snapshots/
+qc_live_state.json
+/test_*.jpg
+tests/previews/
+tests/visual_verification/
+
 # OS files
 .DS_Store
 Thumbs.db

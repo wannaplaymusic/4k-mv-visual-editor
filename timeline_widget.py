@@ -2,10 +2,10 @@ import os
 import math
 import numpy as np
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QSizePolicy
+    QWidget, QHBoxLayout, QLabel, QFrame, QSizePolicy
 )
-from PyQt6.QtCore import Qt, QRect, QRectF, QPointF, pyqtSignal, QSize
-from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QLinearGradient, QPixmap
+from PyQt6.QtCore import Qt, QRect, QPointF, pyqtSignal
+from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPixmap
 
 class MultiTrackTimelineWidget(QWidget):
     """
@@ -45,7 +45,6 @@ class MultiTrackTimelineWidget(QWidget):
         # 60 FPS 三層雙緩衝離屏光柵化快取
         self._bg_cache = None
         self._cache_dirty = True
-        self._last_cursor_x = -1
 
         self.setStyleSheet("""
             MultiTrackTimelineWidget {
@@ -59,9 +58,10 @@ class MultiTrackTimelineWidget(QWidget):
         self.duration = max(1.0, float(duration))
         self.beat_times = beat_times or []
         if waveform is not None and len(waveform) > 0:
-            n_pts = 800
-            stride = max(1, len(waveform) // n_pts)
-            sub = np.abs(waveform[:stride * n_pts].reshape(n_pts, stride))
+            waveform_arr = np.asarray(waveform, dtype=np.float32)
+            n_pts = min(800, len(waveform_arr))
+            stride = max(1, len(waveform_arr) // n_pts)
+            sub = np.abs(waveform_arr[:stride * n_pts].reshape(n_pts, stride))
             self.waveform_peaks = np.max(sub, axis=1)
             mx = np.max(self.waveform_peaks) + 1e-6
             self.waveform_peaks = self.waveform_peaks / mx
@@ -86,8 +86,8 @@ class MultiTrackTimelineWidget(QWidget):
         if prev_x != curr_x:
             # 僅局部髒矩形更新 (Dirty Rect Update)，維持 60FPS
             h = self.height()
-            dirty_left = min(prev_x, curr_x) - 10
-            dirty_w = abs(curr_x - prev_x) + 20
+            dirty_left = max(0, min(prev_x, curr_x) - 24)
+            dirty_w = abs(curr_x - prev_x) + 48
             self.update(QRect(dirty_left, 0, dirty_w, h))
 
     def resizeEvent(self, event):
@@ -246,52 +246,3 @@ class MultiTrackTimelineWidget(QWidget):
             painter.setPen(QColor('#ffffff'))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, time_str)
 
-
-class AudioDynamicsHUDWidget(QFrame):
-    """
-    即時聲學動態與國際 PSE 安全指標儀表板 (Audio Dynamics & PSE Safety HUD)
-    - 4-Stem 動態電平表 (Drums, Bass, Vocals, Other)
-    - Oklch 感知均勻色彩預覽色票
-    - ITU-R BT.1702 光敏性癲癇健康安全實時指示燈
-    """
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet("""
-            AudioDynamicsHUDWidget {
-                background-color: #121216;
-                border: 1px solid #27272a;
-                border-radius: 8px;
-                padding: 6px;
-            }
-        """)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(12)
-
-        self.lbl_title = QLabel("⚡ DYNAMICS HUD", self)
-        self.lbl_title.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 10px;")
-        layout.addWidget(self.lbl_title)
-
-        self.lbl_stems = QLabel("Drums: 0.00 | Bass: 0.00 | Vocals: 0.00 | Other: 0.00", self)
-        self.lbl_stems.setStyleSheet("color: #94a3b8; font-family: monospace; font-size: 10px;")
-        layout.addWidget(self.lbl_stems)
-
-        layout.addStretch()
-
-        self.pse_indicator = QLabel("● PSE SAFE (BT.1702 PASS)", self)
-        self.pse_indicator.setStyleSheet("color: #34d399; font-weight: bold; font-size: 10px;")
-        layout.addWidget(self.pse_indicator)
-
-    def update_metrics(self, stems: dict, pse_safe: bool = True):
-        d = stems.get('drums', 0.0)
-        b = stems.get('bass', 0.0)
-        v = stems.get('vocals', 0.0)
-        o = stems.get('other', 0.0)
-        self.lbl_stems.setText(f"Drums: {d:.2f} | Bass: {b:.2f} | Vocals: {v:.2f} | Other: {o:.2f}")
-
-        if pse_safe:
-            self.pse_indicator.setText("● PSE SAFE (BT.1702 PASS)")
-            self.pse_indicator.setStyleSheet("color: #34d399; font-weight: bold; font-size: 10px;")
-        else:
-            self.pse_indicator.setText("⚠ PSE FLASH ALERT")
-            self.pse_indicator.setStyleSheet("color: #ef4444; font-weight: bold; font-size: 10px;")

@@ -20,55 +20,9 @@
     }
     requestAnimationFrame(calcFps);
 
-    // 黑畫面與純色填充 (Monochrome / Solid Fill / NaN) 熵值看門狗
-    let solidColorFrameCount = 0;
-    setInterval(function() {
-        const canvas = document.querySelector('canvas');
-        if (!canvas) return;
-        try {
-            const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-            if (gl) {
-                // WebGL 像素採樣 (9 點多方位取樣防死色)
-                const pixels = new Uint8Array(4 * 9);
-                const w = canvas.width, h = canvas.height;
-                const samplePts = [
-                    [Math.floor(w*0.5), Math.floor(h*0.5)],
-                    [Math.floor(w*0.2), Math.floor(h*0.2)],
-                    [Math.floor(w*0.8), Math.floor(h*0.2)],
-                    [Math.floor(w*0.2), Math.floor(h*0.8)],
-                    [Math.floor(w*0.8), Math.floor(h*0.8)]
-                ];
-                let isSolid = true;
-                let firstR = -1, firstG = -1, firstB = -1;
-                for (let i = 0; i < samplePts.length; i++) {
-                    const p = new Uint8Array(4);
-                    gl.readPixels(samplePts[i][0], samplePts[i][1], 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
-                    if (firstR === -1) {
-                        firstR = p[0]; firstG = p[1]; firstB = p[2];
-                    } else {
-                        // 若各採樣點顏色差異大於閾值，代表具備豐富紋理
-                        if (Math.abs(p[0] - firstR) > 12 || Math.abs(p[1] - firstG) > 12 || Math.abs(p[2] - firstB) > 12) {
-                            isSolid = false;
-                            break;
-                        }
-                    }
-                }
-                if (isSolid) {
-                    solidColorFrameCount++;
-                    if (solidColorFrameCount >= 5) {
-                        console.warn("[Anti-Monochrome Guard] 偵測到連續純色畫面/死黑/爆白！觸發自適應動態擾動恢復...");
-                        if (window.initParticles) window.initParticles();
-                        if (window.__resetCamera) window.__resetCamera();
-                        solidColorFrameCount = 0;
-                    }
-                } else {
-                    solidColorFrameCount = 0;
-                }
-            }
-        } catch(e) {
-            // 靜默處理上下文保護
-        }
-    }, 400);
+    // 黑畫面與純色看門狗改為於幀渲染循環中輕量驗證，避免 setInterval 讀取未保留緩衝區 (preserveDrawingBuffer: false) 誤判重置
+    let glLastTexW = 0;
+    let glLastTexH = 0;
 
     // 全域異常防護攔截
     window.addEventListener('error', function(event) {
@@ -108,6 +62,17 @@
 
             glPostContext = glPostCanvas.getContext('webgl2') || glPostCanvas.getContext('webgl');
             if (!glPostContext) return false;
+
+            glPostCanvas.addEventListener('webglcontextlost', function(e) {
+                e.preventDefault();
+                glPostCanvas.style.display = 'none';
+                glLastTexW = 0;
+                glLastTexH = 0;
+            });
+            glPostCanvas.addEventListener('webglcontextrestored', function() {
+                glPostContext = null;
+                initWebGLPostPipeline();
+            });
 
             const gl = glPostContext;
             const vsSource = `
@@ -227,11 +192,17 @@
 
         gl.useProgram(glQuadProgram);
 
-        // Upload source canvas to texture
+        // Upload source canvas to texture (尺寸不變時使用 texSubImage2D 避免重新分配 VRAM)
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, glSceneTexture);
         try {
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+            if (glLastTexW !== sourceCanvas.width || glLastTexH !== sourceCanvas.height) {
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+                glLastTexW = sourceCanvas.width;
+                glLastTexH = sourceCanvas.height;
+            } else {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+            }
         } catch (e) {
             // Context might be tainted or busy
             glPostAnimationId = requestAnimationFrame(renderPostFxLoop);

@@ -34,8 +34,27 @@ SYSTEM_PROMPT = """你是一位精通榮格深度心理學、電影蒙太奇理�
 
 class VLMInferenceClient:
     def __init__(self, api_key: Optional[str] = None, ollama_host: str = "http://localhost:11434"):
-        self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        cfg_key = None
+        try:
+            from ai_engine_config import load_ai_config
+            cfg = load_ai_config()
+            cfg_key = cfg.get("gemini_api_key") or cfg.get("api_key")
+        except Exception:
+            pass
+        self.api_key = api_key or os.environ.get("GEMINI_API_KEY") or cfg_key
         self.ollama_host = ollama_host.rstrip("/")
+
+    @staticmethod
+    def _parse_json_response(raw_text: str) -> Dict[str, Any]:
+        text = (raw_text or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        return json.loads(text)
 
     def analyze_module(
         self,
@@ -121,7 +140,7 @@ class VLMInferenceClient:
             res_data = json.loads(response.read().decode("utf-8"))
             candidate = res_data.get("candidates", [])[0]
             raw_text = candidate.get("content", {}).get("parts", [])[0].get("text", "")
-            parsed = json.loads(raw_text)
+            parsed = self._parse_json_response(raw_text)
 
             return ExpressiveProfile(
                 module_id=module_id,
@@ -159,7 +178,7 @@ class VLMInferenceClient:
         )
         with urllib.request.urlopen(req, timeout=8) as response:
             res = json.loads(response.read().decode("utf-8"))
-            parsed = json.loads(res.get("response", "{}"))
+            parsed = self._parse_json_response(res.get("response", "{}"))
             return ExpressiveProfile(
                 module_id=module_id,
                 primary_psychological_state=parsed.get("primary_psychological_state", "hypnotic_trance"),

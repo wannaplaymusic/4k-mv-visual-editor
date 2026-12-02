@@ -19,6 +19,7 @@ SENTINEL-CHRONOS: Ambient & Drone Specialized Auteur Director Engine
    - 注入 0.2~0.8Hz 次感知微動態 (Anti-Troxler Fading Wave)，消除長時間凝視產生的邊緣視盲。
 """
 
+import os
 import math
 import time
 import logging
@@ -164,11 +165,17 @@ class AmbientChronosDirector:
         self.accumulated_spectral_drift = 0.0
         self.smoothed_sub_rumble = 0.0
         self.smoothed_timbral_flux = 0.0
+        self.time_pressure_tau = 0.0
         self.last_audio_timestamp = 0.0
 
-        # 色彩平滑器 (OKLCH)
+        # 色彩平滑器 (OKLCH) — 雙端點鎖定防指數塌縮
         self.active_palette_rgb = self._convert_motif_to_rgb(self.CONTEMPLATIVE_MOTIFS[0])
-        self.target_palette_rgb = list(self.active_palette_rgb)
+        self.source_palette_rgb = [list(c) for c in self.active_palette_rgb]
+        self.target_palette_rgb = [list(c) for c in self.active_palette_rgb]
+
+        # Lookahead SSM 前瞻曲式時間軸 (預設 None，由離線分析預先注入)
+        self._lookahead_times: Optional[List[float]] = None
+        self._lookahead_novelty: Optional[List[float]] = None
 
         # 32 維全態音視微觀調製匯流排
         try:
@@ -262,6 +269,40 @@ class AmbientChronosDirector:
             rgb_list.append([round(c, 4) for c in rgb])
         return rgb_list
 
+    def set_lookahead_timeline(self, times: List[float], novelty_curve: List[float]):
+        """注入全曲預先計算之 SSM 新穎度曲線，供 3~7 秒前瞻式呼吸蓄力運鏡使用"""
+        if times and novelty_curve and len(times) == len(novelty_curve):
+            self._lookahead_times = list(times)
+            self._lookahead_novelty = list(novelty_curve)
+
+    def compute_lookahead_anticipation(self, current_time: float, window_sec: float = 5.0) -> float:
+        """
+        計算未來 window_sec (3~7秒) 內是否即將迎來 SSM 結構轉折/高潮：
+        回傳 anticipation_pull ∈ [0.0, 1.0]，供攝影機提前拉遠蓄力與環境光微調。
+        """
+        if not self._lookahead_times or not self._lookahead_novelty:
+            return 0.0
+        peak_future = 0.0
+        for t_pt, nov_pt in zip(self._lookahead_times, self._lookahead_novelty):
+            dt_f = t_pt - current_time
+            if 0.5 <= dt_f <= window_sec:
+                # 越接近未來 2.5 秒內的峰值，蓄力權重越高
+                w_t = math.sin(math.pi * (dt_f / window_sec))
+                peak_future = max(peak_future, float(nov_pt) * w_t)
+        return float(max(0.0, min(1.0, peak_future)))
+
+    @staticmethod
+    def resolve_lens_profile_for_archetype(archetype_id: str) -> str:
+        """依據導演美學原型自動匹配真實電影攝影機光學鏡頭檔案"""
+        arch = str(archetype_id).lower()
+        if arch in ("tarkovsky", "sparks", "eno"):
+            return "helios_44_2"             # 蘇聯老鏡 58mm 渦旋散景與詩意呼吸
+        if arch in ("kubrick", "dechirico", "ikeda", "noto"):
+            return "cooke_s4"                # 極致銳利無畸變建築透視
+        if arch in ("webb", "monochrome", "hecker"):
+            return "panavision_anamorphic"   # 2:1 橢圓散景與變形寬銀幕眩光
+        return "laowa_24mm_probe"            # 微距極致景深張力
+
     def process_frame(
         self,
         current_time: float,
@@ -322,6 +363,7 @@ class AmbientChronosDirector:
                     self.in_transition = True
                     self.transition_start_time = current_time
                     self.transition_duration = current_motif["morph_duration"]
+                    self.source_palette_rgb = [list(c) for c in self.active_palette_rgb]
                     self.current_motif_index = (self.current_motif_index + 1) % len(self.CONTEMPLATIVE_MOTIFS)
                     next_motif = self.CONTEMPLATIVE_MOTIFS[self.current_motif_index]
                     self.target_palette_rgb = self._convert_motif_to_rgb(next_motif)
@@ -331,24 +373,28 @@ class AmbientChronosDirector:
                         f"(Duration: {self.transition_duration}s)"
                     )
 
-        # 3. 拓撲平滑過渡 (Homeomorphic Morphing) 色彩插值計算
+        # 塔可夫斯基綿延張力積分 (Time Pressure Tau)
+        self.time_pressure_tau += (0.65 * self.smoothed_sub_rumble + 0.35 * self.smoothed_timbral_flux) * max(0.0, float(dt))
+
+        # 3. 拓撲平滑過渡 (Homeomorphic Morphing) 雙端點色彩插值計算
         transition_factor = 0.0
         if self.in_transition:
             trans_elapsed = current_time - self.transition_start_time
             if trans_elapsed >= self.transition_duration:
                 self.in_transition = False
                 self.shot_start_time = current_time
-                self.active_palette_rgb = list(self.target_palette_rgb)
+                self.active_palette_rgb = [list(c) for c in self.target_palette_rgb]
+                self.source_palette_rgb = [list(c) for c in self.target_palette_rgb]
                 transition_factor = 1.0
             else:
-                t_norm = trans_elapsed / self.transition_duration
+                t_norm = max(0.0, min(1.0, trans_elapsed / max(1e-6, self.transition_duration)))
                 transition_factor = t_norm * t_norm * (3.0 - 2.0 * t_norm)
                 interpolated_palette = []
                 for p_idx in range(4):
-                    c_act = self.active_palette_rgb[p_idx]
+                    c_src = self.source_palette_rgb[p_idx]
                     c_tgt = self.target_palette_rgb[p_idx]
                     interp_color = [
-                        c_act[i] + (c_tgt[i] - c_act[i]) * transition_factor
+                        c_src[i] + (c_tgt[i] - c_src[i]) * transition_factor
                         for i in range(3)
                     ]
                     interpolated_palette.append(interp_color)
@@ -364,11 +410,18 @@ class AmbientChronosDirector:
             "u_spectralDrift": round(self.accumulated_spectral_drift % 10.0, 4),
             "u_subRumble": round(min(1.0, self.smoothed_sub_rumble * 1.8), 4),
             "u_timbralFlux": round(min(1.0, self.smoothed_timbral_flux * 1.5), 4),
+            "u_timePressureTau": round(self.time_pressure_tau, 4),
+            "palette": flat_palette,
             "u_palette": flat_palette,
             "u_breathingRate": round(m_params["breathing_rate"], 4),
             "u_translucency": round(m_params["optical_translucency"], 4),
             "u_luminanceGravity": round(m_params["luminance_gravity"], 4),
-            "u_timeDilation": round(m_params["time_dilation"], 4)
+            "u_timeDilation": round(m_params["time_dilation"], 4),
+            # 花叔運鏡預算制: 雙頻正弦斜向微平移 (X/Y 頻率比 0.22 : 0.35) + 定場 1.06x 呼吸鎖定 + 8% 視口安全邊距
+            "u_camPanX": round(math.sin(current_time * 0.22 * m_params["breathing_rate"]) * 0.035, 5),
+            "u_camPanY": round(math.cos(current_time * 0.35 * m_params["breathing_rate"]) * 0.025, 5),
+            "u_camSafeZoom": round(1.06 if not self.in_transition else 1.25 + 0.08 * transition_factor, 4),
+            "u_safeViewportMargin": 0.08
         }
 
         # 5. 整合 32 維全態音視微觀調製 Uniforms
@@ -383,6 +436,11 @@ class AmbientChronosDirector:
             except Exception as e:
                 logger.debug(f"Modulation bus update exception: {e}")
 
+        # 4B. 前瞻式 SSM 蓄力與音畫對位法 (Lookahead Anticipation & Counterpoint Directing)
+        anticipation_pull = self.compute_lookahead_anticipation(current_time, window_sec=5.0)
+        counterpoint_active = (raw_flux > 0.78 and raw_bass > 0.78)
+        lens_profile = self.resolve_lens_profile_for_archetype(active_motif.get("archetype_id", "turrell"))
+
         return {
             "director_mode": "AmbientChronosAuteur",
             "current_motif": active_motif["title"],
@@ -390,6 +448,9 @@ class AmbientChronosDirector:
             "shader_target": active_motif["shader"],
             "in_transition": self.in_transition,
             "transition_progress": round(transition_factor, 4),
+            "lookahead_anticipation": round(anticipation_pull, 4),
+            "counterpoint_active": counterpoint_active,
+            "lens_profile": lens_profile,
             "uniforms": base_uniforms
         }
 
@@ -443,6 +504,14 @@ class AmbientChronosDirector:
                     "start": round(max(0.0, end_t - dissolve_duration), 2),
                     "end": round(end_t, 2),
                     "duration": round(dissolve_duration, 2)
+                },
+                "camera_comfort_budget": {
+                    "min_move_interval_sec": 5.0,
+                    "max_moves_per_15s": 3,
+                    "safe_viewport_margin": 0.08,
+                    "zoom_mode": "establishing_1.06x" if shot_index == 0 else "restrained_relay_1.28x",
+                    "dual_sine_oblique_pan_freq": [0.22, 0.35],
+                    "anti_yoyo_pumping": True
                 },
                 "breathing_cycles": round(shot_duration * 0.1, 1), # 0.1Hz 週期數
                 "color_palette_oklch": motif["oklch_palette"],

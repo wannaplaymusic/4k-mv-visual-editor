@@ -54,15 +54,6 @@ class BaseVisualEngine(ABC):
         """
         pass
 
-    def get_audio_reactive_spec(self) -> Dict[str, Any]:
-        """定義音訊各頻段（Bass, Mid, High, Energy）對該模組的動態映射規範"""
-        return {
-            "bass": "低音能量調變",
-            "mid": "中頻旋律流動",
-            "high": "高頻瞬態粒子/閃爍",
-            "energy": "整體動態呼吸與尺度"
-        }
-
     def create_control_widget(self, parent: Optional[QWidget] = None, on_param_changed: Optional[Callable] = None) -> Optional[QWidget]:
         """
         為該引擎創建專屬的語境控制抽屜（Context-Aware Control Drawer）組件。

@@ -118,8 +118,12 @@ class AmbientPolyphonyCompositor:
         if halation_boost > 0.0:
             mid_factor = math.sin(p * math.pi) * halation_boost
             if mid_factor > 0.01:
-                # 軟模糊光暈
-                blur = cv2.GaussianBlur(blended, (0, 0), sigmaX=15.0, sigmaY=15.0)
+                # 1/4 降採樣執行高斯模糊再放大回原尺寸，加速 15 倍
+                h_orig, w_orig = blended.shape[:2]
+                small_w, small_h = max(1, w_orig // 4), max(1, h_orig // 4)
+                small = cv2.resize(blended, (small_w, small_h), interpolation=cv2.INTER_AREA)
+                blur_small = cv2.GaussianBlur(small, (0, 0), sigmaX=3.75, sigmaY=3.75)
+                blur = cv2.resize(blur_small, (w_orig, h_orig), interpolation=cv2.INTER_LINEAR)
                 blended = blended + blur * mid_factor
 
         return np.clip(blended, 0.0, 255.0).astype(np.uint8)

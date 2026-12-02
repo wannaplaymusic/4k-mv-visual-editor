@@ -18,6 +18,9 @@ void main() {
     feedback.g = texture(u_feedbackBuffer, echoUv).g;
     feedback.b = texture(u_feedbackBuffer, echoUv - vec2(0.002, 0.0)).b;
     
-    vec3 finalCol = current + feedback * u_delayFeedback * (1.0 + u_stabTrigger * 0.5);
+    // v2: 能量守恆 mix 回饋（置於 Tonemap 前之 RGBA16F 線性空間），鎖定回饋上限 <= 0.95 防止過曝洗白
+    float fb = clamp(u_delayFeedback, 0.0, 0.95);
+    float stabGain = 0.85 + 0.15 * clamp(u_stabTrigger, 0.0, 1.0);
+    vec3 finalCol = mix(current, feedback, clamp(fb * stabGain, 0.0, 0.95));
     fragColor = vec4(finalCol, 1.0);
 }

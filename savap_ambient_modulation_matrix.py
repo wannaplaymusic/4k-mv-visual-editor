@@ -20,6 +20,60 @@ logger = logging.getLogger("SAVAP.ModulationMatrix")
 
 
 @dataclass
+class OneEuroFilter:
+    """
+    One Euro Filter (Casiez et al., CHI 2012) 自適應低通濾波器：
+    - 靜態長音時截止頻率收斂至 min_cutoff (0.004 ~ 0.1 Hz)，強力抑制頻譜微抖動；
+    - 突發泛音/張力爬升時依平滑導數 |dx_hat| 線性推高截止頻率，瞬間消除延遲。
+    """
+    min_cutoff: float = 0.05
+    beta: float = 0.35
+    d_cutoff: float = 1.0
+    x_prev: Optional[float] = None
+    dx_prev: float = 0.0
+
+    @staticmethod
+    def _alpha(dt: float, cutoff: float) -> float:
+        r = 2.0 * math.pi * max(1e-5, cutoff) * max(1e-5, dt)
+        return r / (r + 1.0)
+
+    def step(self, x: float, dt: float) -> float:
+        dt = max(0.001, min(0.25, float(dt)))
+        if self.x_prev is None:
+            self.x_prev = float(x)
+            self.dx_prev = 0.0
+            return self.x_prev
+        a_d = self._alpha(dt, self.d_cutoff)
+        dx = (float(x) - self.x_prev) / dt
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(dt, cutoff)
+        x_hat = a * float(x) + (1.0 - a) * self.x_prev
+        self.x_prev = x_hat
+        self.dx_prev = dx_hat
+        return x_hat
+
+
+@dataclass
+class SpeedIntegrator:
+    """
+    速率積分時鐘（Velocity-driven Clock）：
+    以時間累加 theta += dt * (base_speed + gain * max(energy_floor, energy))
+    取代瞬時振幅直接縮放座標，確保靜音留白期維持零重力呼吸而不歸零消失。
+    """
+    phase: float = 0.0
+    base_speed: float = 0.05
+    gain: float = 0.35
+    energy_floor: float = 0.22
+
+    def step(self, energy: float, dt: float) -> float:
+        dt = max(0.001, min(0.25, float(dt)))
+        eff_energy = max(self.energy_floor, float(energy))
+        self.phase += dt * (self.base_speed + self.gain * eff_energy)
+        return self.phase
+
+
+@dataclass
 class BallisticSmoother:
     """
     非對稱彈道濾波器 (Asymmetric Ballistic Envelope Follower)
@@ -115,6 +169,11 @@ class SAVAPAmbientModulationBus:
         self.smooth_spectral_flatness = BallisticSmoother(current_value=0.2, attack_tau=1.5, release_tau=12.0)
         self.smooth_harmonic_tension = BallisticSmoother(current_value=0.3, attack_tau=0.8, release_tau=8.0)
 
+        # v2: One Euro 自適應濾波 + SpeedIntegrator 動態時鐘
+        self.one_euro_sub = OneEuroFilter(min_cutoff=0.04, beta=0.35, d_cutoff=1.0)
+        self.one_euro_centroid = OneEuroFilter(min_cutoff=0.06, beta=0.40, d_cutoff=1.0)
+        self.speed_integrator = SpeedIntegrator(base_speed=0.06, gain=0.32, energy_floor=0.22)
+
         self.params = Ambient32DParameters()
         self.accumulated_phase = 0.0
 
@@ -137,18 +196,21 @@ class SAVAPAmbientModulationBus:
         raw_flatness = float(audio_telemetry.get("spectral_flatness", 0.2))
         raw_tension = float(audio_telemetry.get("tension", 0.3))
 
-        sub = self.smooth_sub_rumble.step(raw_sub, dt)
-        centroid = self.smooth_spectral_centroid.step(raw_centroid, dt)
+        sub = self.smooth_sub_rumble.step(self.one_euro_sub.step(raw_sub, dt), dt)
+        centroid = self.smooth_spectral_centroid.step(self.one_euro_centroid.step(raw_centroid, dt), dt)
         flux = self.smooth_timbral_flux.step(raw_flux, dt)
         flatness = self.smooth_spectral_flatness.step(raw_flatness, dt)
         tension = self.smooth_harmonic_tension.step(raw_tension, dt)
+
+        # SpeedIntegrator 動態時鐘（靜音不歸零、隨能量柔和加速）
+        self.accumulated_phase = self.speed_integrator.step(sub, dt) * (2.0 * math.pi * max(0.05, breathing_rate * 4.0))
 
         # 慢速呼吸正弦波 (0.05 ~ 0.2 Hz)
         breath_wave = 0.5 + 0.5 * math.sin(self.accumulated_phase)
 
         # ── 2. 非線性映射：空間幾何與高維流形 (6 維) ──
-        # Sub-bass 驅動空間領域扭曲振幅
-        self.params.u_domainWarpAmp = round(0.05 + (sub * 0.28) + (breath_wave * 0.04), 4)
+        # Sub-bass 驅動空間領域扭曲振幅 (v2 統一安全上限 <= 0.22)
+        self.params.u_domainWarpAmp = round(min(0.22, 0.04 + (sub * 0.14) + (breath_wave * 0.04)), 4)
         # 音色通量驅動空間擾動頻率
         self.params.u_domainWarpFreq = round(1.0 + (flux * 3.5), 4)
         # 和弦緊張度反向控制流形融解黏滯度 (越放鬆越有機融解)
@@ -198,7 +260,7 @@ class SAVAPAmbientModulationBus:
         self.params.u_memoryFeedbackGain = round(0.70 + (breath_wave * 0.18), 4)
 
         self.params.u_antiTroxlerRate = 0.33 # 0.33Hz 生理恆定震顫
-        self.params.u_oklchChromaClamp = 0.10 # 恆定冥想色度鉗制
+        self.params.u_oklchChromaClamp = 0.068 # v2 統一 Ambient Oklab 色度安全硬頂 (<= 0.068)
         self.params.u_perceptualEntropy = round(1.4 + (flatness * 0.8), 2)
         self.params.u_subconsciousJitter = round(0.008 + (flux * 0.02), 4)
         self.params.u_dissolutionThreshold = round(0.50 + (breath_wave * 0.35), 4)

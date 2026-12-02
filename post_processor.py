@@ -1,11 +1,10 @@
 import os
-import sys
 import math
 import random
 import logging
-from typing import Optional, Dict, Any, List, Tuple, Union, Callable
+from typing import Optional, Dict, Any, List
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageChops, ImageFilter
+from PIL import Image, ImageDraw, ImageChops
 
 import json
 import time
@@ -15,6 +14,7 @@ import collections
 logger = logging.getLogger("StandaloneInjector.PostProcessor")
 
 _VJ_FX_HISTORY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets_cache", "vj_fx_history.json")
+_PURE_FX_GENOME_LEDGER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets_cache", "pure_fx_genome_ledger.json")
 
 def _load_vj_fx_history(max_entries=50):
     try:
@@ -210,16 +210,27 @@ class PhotosensitiveSafetyLimiter:
         }
 
 
+_SRGB_NORM = np.arange(256, dtype=np.float32) / 255.0
+_SRGB_TO_LINEAR_LUT = np.where(
+    _SRGB_NORM > 0.04045,
+    ((_SRGB_NORM + 0.055) / 1.055) ** 2.4,
+    _SRGB_NORM / 12.92
+).astype(np.float32)
+
+
 def srgb_to_oklab(img_np):
     """
     高速向量化 sRGB (0~255) 轉 Oklab (float32)
     L in [0, 1], a in [-0.4, 0.4], b in [-0.4, 0.4]
     """
-    c = img_np.astype(np.float32) / 255.0
-    mask = c > 0.04045
-    c_lin = np.empty_like(c)
-    c_lin[mask] = ((c[mask] + 0.055) / 1.055) ** 2.4
-    c_lin[~mask] = c[~mask] / 12.92
+    if img_np.dtype == np.uint8:
+        c_lin = _SRGB_TO_LINEAR_LUT[img_np]
+    else:
+        c = img_np.astype(np.float32) / 255.0
+        mask = c > 0.04045
+        c_lin = np.empty_like(c)
+        c_lin[mask] = ((c[mask] + 0.055) / 1.055) ** 2.4
+        c_lin[~mask] = c[~mask] / 12.92
 
     r, g, b = c_lin[:, :, 0], c_lin[:, :, 1], c_lin[:, :, 2]
     l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
@@ -463,62 +474,70 @@ class FXPolymorphicMutationEngine:
     @classmethod
     def apply_color_polarization(cls, img_np: np.ndarray, dna: dict, intensity: float) -> np.ndarray:
         """
-        依據突變 DNA 將畫面色彩映射至當前高階 ACES 工業調色盤或極化互補色
+        依據突變 DNA 將畫面色彩映射至當前高階 ACES 工業調色盤或極化互補色 (256-LUT 超高速實作)
         """
         if intensity < 0.02 or img_np is None:
             return img_np
         pol = dna.get('color_polarity', 0)
         eff = float(np.clip(intensity, 0.0, 1.0))
 
-        if pol == 0:
-            # 模式 0: ACES 調色盤通道亮度雙色調映射 (Duotone Map)
-            pal = dna.get('palette', cls.ACES_INDUSTRIAL_MONOLITH)
-            gray = (0.299 * img_np[:, :, 0] + 0.587 * img_np[:, :, 1] + 0.114 * img_np[:, :, 2]) / 255.0
-            idx_low = np.clip((gray * 3.0).astype(np.int32), 0, 2)
-            idx_high = np.clip(idx_low + 1, 0, 3)
-            frac = (gray * 3.0 - idx_low)[:, :, None]
-            c_low = pal[idx_low]
-            c_high = pal[idx_high]
-            mapped = (c_low * (1.0 - frac) + c_high * frac).astype(np.float32)
-            out = img_np.astype(np.float32) * (1.0 - eff * 0.7) + mapped * (eff * 0.7)
-            return np.clip(out, 0, 255).astype(np.uint8)
+        if cv2 is not None:
+            if pol == 0:
+                # 模式 0: ACES 調色盤通道亮度雙色調映射 (256-LUT Duotone Map)
+                pal = np.asarray(dna.get('palette', cls.ACES_INDUSTRIAL_MONOLITH), dtype=np.float32)
+                x_lut = np.linspace(0.0, 3.0, 256, dtype=np.float32)
+                idx_l = np.clip(x_lut.astype(np.int32), 0, 2)
+                idx_h = np.clip(idx_l + 1, 0, 3)
+                frac = (x_lut - idx_l)[:, None]
+                lut_rgb = np.clip(pal[idx_l] * (1.0 - frac) + pal[idx_h] * frac, 0, 255).astype(np.uint8).reshape(256, 1, 3)
+                gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+                mapped = cv2.LUT(cv2.merge((gray, gray, gray)), lut_rgb)
+                alpha = eff * 0.7
+                return cv2.addWeighted(img_np, 1.0 - alpha, mapped, alpha, 0)
 
-        elif pol == 1:
-            # 模式 1: 霓虹酸性極化反轉 (Chroma Solarization Inversion)
-            c = img_np.astype(np.float32)
-            solar = np.where(c > 128.0, 255.0 - c, c * 1.5)
-            out = c * (1.0 - eff * 0.65) + solar * (eff * 0.65)
-            return np.clip(out, 0, 255).astype(np.uint8)
+            elif pol == 1:
+                # 模式 1: 霓虹酸性極化反轉 (256-LUT Chroma Solarization Inversion)
+                x_lut = np.arange(256, dtype=np.float32)
+                solar_lut = np.clip(np.where(x_lut > 128.0, 255.0 - x_lut, x_lut * 1.5), 0, 255).astype(np.uint8)
+                solar = cv2.LUT(img_np, solar_lut)
+                alpha = eff * 0.65
+                return cv2.addWeighted(img_np, 1.0 - alpha, solar, alpha, 0)
 
-        elif pol == 2:
-            # 模式 2: 冷暖雙峰對比分離 (Split Toning)
-            shift = dna.get('chroma_shift', 0.08) * 255.0 * eff
-            out = img_np.astype(np.float32).copy()
-            out[:, :, 0] = np.clip(out[:, :, 0] + shift, 0, 255)  # Boost Red
-            out[:, :, 2] = np.clip(out[:, :, 2] - shift * 0.7, 0, 255) # Dim Blue
-            return out.astype(np.uint8)
+            elif pol == 2:
+                # 模式 2: 冷暖雙峰對比分離 (256-LUT Split Toning)
+                shift = float(dna.get('chroma_shift', 0.08)) * 255.0 * eff
+                x_lut = np.arange(256, dtype=np.float32)
+                lut_r = np.clip(x_lut + shift, 0, 255).astype(np.uint8)
+                lut_g = x_lut.astype(np.uint8)
+                lut_b = np.clip(x_lut - shift * 0.7, 0, 255).astype(np.uint8)
+                lut_rgb = np.stack((lut_r, lut_g, lut_b), axis=-1).reshape(256, 1, 3)
+                return cv2.LUT(img_np, lut_rgb)
 
-        elif pol == 3:
-            # 模式 3: 高反差純黑白鎢金高光 (High-Key Monolith Tint)
-            gray = (0.299 * img_np[:, :, 0] + 0.587 * img_np[:, :, 1] + 0.114 * img_np[:, :, 2])
-            mono = np.dstack([gray, gray * 0.95, gray * 0.85]).astype(np.float32)
-            out = img_np.astype(np.float32) * (1.0 - eff * 0.8) + mono * (eff * 0.8)
-            return np.clip(out, 0, 255).astype(np.uint8)
+            elif pol == 3:
+                # 模式 3: 高反差純黑白鎢金高光 (High-Key Monolith Tint)
+                gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+                x_lut = np.arange(256, dtype=np.float32)
+                lut_rgb = np.stack((
+                    x_lut.astype(np.uint8),
+                    np.clip(x_lut * 0.95, 0, 255).astype(np.uint8),
+                    np.clip(x_lut * 0.85, 0, 255).astype(np.uint8)
+                ), axis=-1).reshape(256, 1, 3)
+                mono = cv2.LUT(cv2.merge((gray, gray, gray)), lut_rgb)
+                alpha = eff * 0.8
+                return cv2.addWeighted(img_np, 1.0 - alpha, mono, alpha, 0)
 
         return img_np
 
 
 class TimeDisplacementBuffer:
     """時空反饋狹縫掃描（Slit-Scan）影格環形緩衝區 (NumPy 原生直通)"""
-    def __init__(self, max_size=30):
-        self.max_size = max_size
-        self.buffer = []
+    def __init__(self, max_size=30, max_frames=None):
+        self.max_size = max_frames if max_frames is not None else max_size
+        self.buffer = collections.deque(maxlen=self.max_size)
         self._grid_cache = None
 
     def push(self, img_np):
         self.buffer.append(img_np.copy())
-        if len(self.buffer) > self.max_size:
-            self.buffer.pop(0)
 
     def apply(self, img_np, intensity):
         if len(self.buffer) < 5 or intensity < 0.05 or cv2 is None:
@@ -658,35 +677,6 @@ class FeedbackSystem:
         except Exception as e:
             logger.error(f"Error in reaction-diffusion feedback: {e}")
             return img_np
-
-
-class VJAestheticEngine:
-    """4K MV 全域 VJ 審美引擎"""
-    PRESETS = {
-        'CYBERPUNK': {'primary_rgb': (0, 240, 255), 'secondary_rgb': (255, 0, 85), 'bg_rgb': (11, 14, 20)},
-        'SYNTHWAVE': {'primary_rgb': (121, 40, 202), 'secondary_rgb': (255, 0, 128), 'bg_rgb': (15, 5, 29)},
-        'FLUID': {'primary_rgb': (0, 223, 137), 'secondary_rgb': (3, 105, 161), 'bg_rgb': (30, 41, 59)},
-        'MONOCHROME': {'primary_rgb': (245, 158, 11), 'secondary_rgb': (113, 113, 122), 'bg_rgb': (9, 9, 11)}
-    }
-
-    @staticmethod
-    def get_harmonic_color(pitch_class=0, energy=0.5, is_minor=False):
-        base_hue = (pitch_class * 30 + 15) % 360
-        sat = (0.35 + energy * 0.25) if is_minor else (0.65 + energy * 0.25)
-        light = (0.25 + energy * 0.30) if is_minor else (0.45 + energy * 0.30)
-        
-        c = (1.0 - abs(2.0 * light - 1.0)) * sat
-        x = c * (1.0 - abs((base_hue / 60.0) % 2 - 1.0))
-        m = light - c / 2.0
-        
-        if base_hue < 60: r, g, b = c, x, 0.0
-        elif base_hue < 120: r, g, b = x, c, 0.0
-        elif base_hue < 180: r, g, b = 0.0, c, x
-        elif base_hue < 240: r, g, b = 0.0, x, c
-        elif base_hue < 300: r, g, b = x, 0.0, c
-        else: r, g, b = c, 0.0, x
-            
-        return (float(r + m), float(g + m), float(b + m))
 
 
 class ProceduralCameraRig:
@@ -871,13 +861,13 @@ class SpatialTriadRelighting:
 
 class AudioParticleFluidEngine:
     """
-    工業級超維動態粒子形態引擎 (Metamorphic Audio-Reactive Particle Engine)
-    - 每次生成具備唯一宇宙基因 (Cosmic DNA: 形態族群、對稱階數、物理力場、相變速度)
+    工業級超維動態粒子形態引擎 (Metamorphic Audio-Reactive Particle Engine v2.0 - 12x10x8 Matrix)
+    - 每次生成具備唯一宇宙基因 (Cosmic DNA: 12 大形態族群、對稱階數、10 大物理力場、8 大發射拓撲)
     - 粒子本身拓撲幾何根據即時音樂特徵劇烈形變 (Morphological Deformation):
-      * Sub-Bass / Kick: 突刺多角星芒爆發 (Stellated Star Eruption) 與彈性果凍擠壓 (Squash & Stretch)
-      * Mid / Vocal: 邊緣流體諧波波動 (Harmonic Undulation) 與自旋扭轉
-      * High / Hi-hat: 晶體斷裂稜角震顫 (Crystalline Faceting Jitter) 與量子微粒發射
-    - 物理場矩陣: 渦流吸引子、洛倫茲混沌、諧振彈簧力與仿生集群
+      * Sub-Bass / Kick: 突刺多角星芒爆發、果凍擠壓、空化氣泡半月板與彈道激波排斥
+      * Mid / Vocal: 邊緣流體諧波波動、發光水母傘狀收縮、曼陀羅花瓣與卡門尾流擺動
+      * High / Hi-hat: 晶體斷裂稜角震顫、彈道碎玻璃破片、雷射向量節點與磁流體磁針
+    - 支援 Hard Techno 專屬無黏滯、超高速彈道/雷射幾何碎裂粒子模式 (is_hard_techno=True)
     """
     MORPH_FAMILIES = [
         'StellatedStar',           # 星芒突刺多邊形 (Bass 強度驅動芒刺暴展)
@@ -885,38 +875,69 @@ class AudioParticleFluidEngine:
         'QuantumResonanceRing',    # 量子共振同心環 (高頻激發衛星光點公轉)
         'CrystallinePrism',        # 動態晶體多稜鏡 (Hihat 觸發邊緣碎裂微震顫)
         'MetamorphicVoronoi',      # 沃羅諾伊動態晶胞拓撲
-        'CosmicFilament'           # 星雲超弦動態發光纖維
+        'CosmicFilament',          # 星雲超弦動態發光纖維
+        'BallisticShrapnel',       # 銳角金屬/碎玻璃多邊形破片 (Hard Techno / Industrial 專屬)
+        'LaserVectorNode',         # 高對比十字準星與向量連線節點 (CyberGlitch / Industrial 專屬)
+        'BioluminescentMedusa',    # 深海發光水母傘狀收縮觸手形態 (Ambient / BioOrganic 專屬)
+        'FerroMagneticNeedle',     # 順應速度切線方向拉伸的尖銳磁針液滴 (Acid / Hardcore 專屬)
+        'SacredMandalaPetal',      # 隨和弦音高張合的多層對稱蓮花幾何瓣 (Psychedelic 專屬)
+        'BubbleMeniscusRing'       # 具備菲涅耳邊緣高光與破裂彈性的空化氣泡環
     ]
     PHYSICS_MODES = [
         'VortexAttractor',         # 雙奇異點渦流吸積
         'LorenzChaos',             # 洛倫茲奇異吸子微擾
         'HarmonicSpring',          # 諧振子核心吸引回彈
         'BrownianQuantum',         # 布朗分子熱運動與量子隧穿
-        'BoidsCentering'           # 仿生群體凝聚與速度匹配
+        'BoidsCentering',          # 仿生群體凝聚與速度匹配
+        'AizawaChaos',             # Aizawa 奇異吸引子環面螺旋力場
+        'ChladniNodalSnap',        # 克拉尼駐波節線量子跳躍鎖定力場
+        'KarmanWakeFlow',          # 卡門渦街橫向交錯擺動尾流力場
+        'CurlTurbulence',          # 無散度多八度旋度湍流平流場
+        'ShockwaveRepulsion'       # 重低音瞬態觸發的庫侖爆炸徑向排斥激波場
     ]
-    EMISSION_PATTERNS = ['RadialBloom', 'SpiralHelix', 'DualAttractors', 'UpwardFountain', 'EdgeRingInward']
+    EMISSION_PATTERNS = [
+        'RadialBloom', 'SpiralHelix', 'DualAttractors', 'UpwardFountain', 'EdgeRingInward',
+        'KarmanJetStream', 'LemniscateInfinity', 'ChladniGridSpawn'
+    ]
 
-    def __init__(self, max_particles=350, seed_string=None):
+    def __init__(self, max_particles=1200, seed_string=None, is_hard_techno=False):
         import hashlib
         self.max_particles = max_particles
         self.particles = []
         self.cooldown = 0
+        self.is_hard_techno = bool(is_hard_techno)
         
         # 1. 唯一宇宙基因程序化隨機 (Procedural Cosmic DNA)
         hash_val = int(hashlib.md5((seed_string or "unique_metamorphic_particle").encode('utf-8')).hexdigest(), 16)
         rng = random.Random(hash_val)
 
+        if self.is_hard_techno:
+            ht_morphs = ['BallisticShrapnel', 'LaserVectorNode', 'FerroMagneticNeedle', 'CrystallinePrism']
+            ht_physics = ['ShockwaveRepulsion', 'KarmanWakeFlow', 'ChladniNodalSnap', 'VortexAttractor']
+            ht_emissions = ['RadialBloom', 'KarmanJetStream', 'ChladniGridSpawn', 'EdgeRingInward']
+            morph_choice = rng.choice(ht_morphs)
+            phys_choice = rng.choice(ht_physics)
+            emit_choice = rng.choice(ht_emissions)
+            visc_val = rng.uniform(0.84, 0.92)  # 硬核低黏滯俐落衰減
+        else:
+            morph_choice = rng.choice(self.MORPH_FAMILIES)
+            phys_choice = rng.choice(self.PHYSICS_MODES)
+            emit_choice = rng.choice(self.EMISSION_PATTERNS)
+            visc_val = rng.uniform(0.91, 0.985)
+
         self.dna = {
-            'morph_family': rng.choice(self.MORPH_FAMILIES),
-            'physics_mode': rng.choice(self.PHYSICS_MODES),
-            'emission_pattern': rng.choice(self.EMISSION_PATTERNS),
+            'morph_family': morph_choice,
+            'physics_mode': phys_choice,
+            'emission_pattern': emit_choice,
             'symmetry_n': rng.choice([3, 4, 5, 6, 7, 8, 10, 12]),   # 對稱星芒階數
-            'viscosity': rng.uniform(0.91, 0.985),                   # 物理流體阻尼
+            'viscosity': visc_val,                                   # 物理流體阻尼
             'elastic_squash': rng.uniform(0.6, 1.4),                 # 果凍形變彈性剛度
             'spin_speed': rng.uniform(1.2, 4.5),                     # 固有角動量
             'spike_reach': rng.uniform(0.8, 2.2),                    # 低音芒刺伸展極限
             'harmonic_nodes': rng.randint(3, 9),                     # 中頻諧波節點數
-            'jitter_scale': rng.uniform(0.15, 0.45)                  # 高頻稜角碎裂度
+            'jitter_scale': rng.uniform(0.15, 0.45),                 # 高頻稜角碎裂度
+            'chladni_n': rng.randint(2, 6),                          # 克拉尼駐波模態 n
+            'chladni_m': rng.randint(3, 7)                           # 克拉尼駐波模態 m
         }
         self.rng = rng
 
@@ -946,10 +967,10 @@ class AudioParticleFluidEngine:
         if self.cooldown > 0:
             self.cooldown -= 1
         
-        spawn_trigger = (is_beat and beat_energy > 0.45) or (len(self.particles) < int(25 * eff_intensity) and self.rng.random() < 0.30)
+        spawn_trigger = (is_beat and beat_energy > 0.35) or (len(self.particles) < int(110 * eff_intensity) and self.rng.random() < 0.45)
         if spawn_trigger and len(self.particles) < self.max_particles and self.cooldown == 0:
-            self.cooldown = int(18 / max(0.5, eff_intensity))
-            num_to_spawn = int((8 + 28 * beat_energy + 20 * sub_bass) * eff_intensity)
+            self.cooldown = int(6 / max(0.5, eff_intensity))
+            num_to_spawn = int((22 + 54 * beat_energy + 38 * sub_bass) * eff_intensity)
             
             # 色彩基調映射
             base_hue = (chord_hue + self.rng.randint(-20, 20)) % 360.0
@@ -975,6 +996,34 @@ class AudioParticleFluidEngine:
                     cy = h * 0.5 + math.sin(theta) * rad_s
                     ang = theta + math.pi / 2.0
                     spd = self.rng.uniform(4.0, 14.0)
+                elif pattern == 'EdgeRingInward':
+                    theta = self.rng.uniform(0, math.tau)
+                    rad_e = min(w, h) * 0.48
+                    cx = w * 0.5 + math.cos(theta) * rad_e
+                    cy = h * 0.5 + math.sin(theta) * rad_e
+                    ang = theta + math.pi + self.rng.uniform(-0.35, 0.35)
+                    spd = self.rng.uniform(6.0, 18.0) * (0.8 + beat_energy)
+                elif pattern == 'KarmanJetStream':
+                    cx = w * 0.06
+                    cy = h * (0.32 if (i % 2 == 0) else 0.68) + math.sin(t * 4.0 + i) * (h * 0.08)
+                    ang = self.rng.uniform(-0.28, 0.28)
+                    spd = self.rng.uniform(11.0, 26.0) * (0.8 + 1.1 * beat_energy)
+                elif pattern == 'LemniscateInfinity':
+                    phi = t * 2.4 + (i * math.tau / max(1, num_to_spawn))
+                    denom_l = 1.0 + math.sin(phi) ** 2
+                    cx = w * 0.5 + (w * 0.34) * math.cos(phi) / denom_l
+                    cy = h * 0.5 + (h * 0.34) * math.sin(phi) * math.cos(phi) / denom_l
+                    ang = phi + math.pi * 0.5
+                    spd = self.rng.uniform(4.5, 14.0) * (0.8 + beat_energy)
+                elif pattern == 'ChladniGridSpawn':
+                    n_c = self.dna.get('chladni_n', 3)
+                    m_c = self.dna.get('chladni_m', 5)
+                    gx = (i % n_c + 0.5) / float(n_c)
+                    gy = ((i // n_c) % m_c + 0.5) / float(m_c)
+                    cx = gx * w + self.rng.uniform(-18.0, 18.0)
+                    cy = gy * h + self.rng.uniform(-18.0, 18.0)
+                    ang = self.rng.uniform(0, math.tau)
+                    spd = self.rng.uniform(3.5, 15.0) * (0.8 + 1.2 * sub_bass)
                 else:
                     cx, cy = w * 0.5, h * 0.5
                     ang = self.rng.uniform(0, math.tau)
@@ -982,7 +1031,7 @@ class AudioParticleFluidEngine:
 
                 vx = math.cos(ang) * spd
                 vy = math.sin(ang) * spd
-                life = self.rng.uniform(1.2, 3.2)
+                life = self.rng.uniform(0.85, 2.1) if self.is_hard_techno else self.rng.uniform(1.2, 3.2)
                 sz = self.rng.uniform(10.0, 36.0) * (0.8 + 0.6 * sub_bass)
                 rot = self.rng.uniform(0, math.tau)
                 rot_spd = self.rng.uniform(-1.0, 1.0) * self.dna['spin_speed']
@@ -1004,11 +1053,15 @@ class AudioParticleFluidEngine:
         phys_mode = self.dna['physics_mode']
         viscosity = self.dna['viscosity']
 
+        # 預計算群體中心供 BoidsCentering 使用
+        mean_x = sum(p[0] for p in self.particles) / len(self.particles)
+        mean_y = sum(p[1] for p in self.particles) / len(self.particles)
+
         # 3. 粒子物理更新與形變繪製
         for p in self.particles:
             x, y, vx, vy, life, max_life, sz, color, rot, rot_spd, mass = p
             
-            # --- 物理力場作用 ---
+            # --- 10 大物理力場作用 ---
             if phys_mode == 'VortexAttractor':
                 dx = x - w * 0.5
                 dy = y - h * 0.5
@@ -1023,7 +1076,44 @@ class AudioParticleFluidEngine:
                 dy = h * 0.5 - y
                 vx += (dx * 0.8) * dt
                 vy += (dy * 0.8) * dt
-            else: # BrownianQuantum / Boids
+            elif phys_mode == 'BoidsCentering':
+                vx += ((mean_x - x) * 0.45 + math.cos(t * 2.0) * 18.0) * dt
+                vy += ((mean_y - y) * 0.45 + math.sin(t * 2.0) * 18.0) * dt
+            elif phys_mode == 'AizawaChaos':
+                nx = (x - w * 0.5) / max(1.0, w * 0.35)
+                ny = (y - h * 0.5) / max(1.0, h * 0.35)
+                nz = math.sin(t * 1.6 + (nx * nx + ny * ny))
+                ax = (nz - 0.7) * nx - 3.5 * ny
+                ay = 3.5 * nx + (nz - 0.7) * ny
+                vx += ax * 28.0 * dt
+                vy += ay * 28.0 * dt
+            elif phys_mode == 'ChladniNodalSnap':
+                n_c = self.dna.get('chladni_n', 3)
+                m_c = self.dna.get('chladni_m', 5)
+                ux = x / max(1.0, float(w))
+                uy = y / max(1.0, float(h))
+                grad_x = -math.sin(n_c * math.pi * ux) * math.cos(m_c * math.pi * uy)
+                grad_y = math.cos(m_c * math.pi * ux) * math.sin(n_c * math.pi * uy)
+                vx += grad_x * 65.0 * (0.6 + sub_bass) * dt
+                vy += grad_y * 65.0 * (0.6 + sub_bass) * dt
+            elif phys_mode == 'KarmanWakeFlow':
+                uy = (y - h * 0.5) / max(1.0, h * 0.5)
+                wake_sign = 1.0 if uy >= 0 else -1.0
+                vx += (26.0 * (0.7 + beat_energy)) * dt
+                vy += math.sin(x * 0.025 - t * 6.5) * 58.0 * wake_sign * dt
+            elif phys_mode == 'CurlTurbulence':
+                curl_u = math.sin(y * 0.016 + t * 2.8) + 0.5 * math.cos(x * 0.032 - t * 3.5)
+                curl_v = -math.cos(x * 0.016 - t * 2.5) + 0.5 * math.sin(y * 0.032 + t * 3.2)
+                vx += curl_u * 48.0 * (0.7 + audio_mid) * dt
+                vy += curl_v * 48.0 * (0.7 + audio_mid) * dt
+            elif phys_mode == 'ShockwaveRepulsion':
+                dx = x - w * 0.5
+                dy = y - h * 0.5
+                dist = math.hypot(dx, dy) + 1.0
+                repulse = (95.0 * (0.5 + 1.6 * sub_bass + beat_energy)) / max(0.5, mass)
+                vx += (dx / dist) * repulse * dt
+                vy += (dy / dist) * repulse * dt
+            else:  # BrownianQuantum
                 vx += self.rng.uniform(-25.0, 25.0) * dt * (1.0 + audio_high)
                 vy += self.rng.uniform(-25.0, 25.0) * dt * (1.0 + audio_high)
 
@@ -1042,7 +1132,7 @@ class AudioParticleFluidEngine:
                 # --- 核心形變演算法 (Audio-Driven Morphological Deformation) ---
                 self._draw_morphing_particle(
                     overlay, x, y, cur_sz, color, rot, t,
-                    sub_bass, audio_mid, audio_high, beat_energy
+                    sub_bass, audio_mid, audio_high, beat_energy, vx, vy
                 )
                 
                 new_particles.append([x, y, vx, vy, life, max_life, sz, color, rot, rot_spd, mass])
@@ -1051,8 +1141,8 @@ class AudioParticleFluidEngine:
         blend_alpha = min(0.40, (0.16 + 0.20 * beat_energy + 0.12 * sub_bass) * eff_intensity)
         return cv2.addWeighted(img_np, 1.0 - blend_alpha, overlay, blend_alpha, 0)
 
-    def _draw_morphing_particle(self, canvas, cx, cy, sz, color, rot, t, sub_bass, audio_mid, audio_high, beat_energy):
-        """根據宇宙 DNA 與實時音訊特徵，動態形變繪製粒子頂點拓撲 (Shape Morphing)"""
+    def _draw_morphing_particle(self, canvas, cx, cy, sz, color, rot, t, sub_bass, audio_mid, audio_high, beat_energy, vx=0.0, vy=0.0):
+        """根據宇宙 DNA 與實時音訊特徵，動態形變繪製 12 大粒子頂點拓撲 (Shape Morphing)"""
         fam = self.dna['morph_family']
         sym_n = self.dna['symmetry_n']
         
@@ -1080,7 +1170,6 @@ class AudioParticleFluidEngine:
             pts = []
             for i in range(num_pts):
                 theta = rot + (i * math.tau / num_pts)
-                # 中頻諧波節點擾動
                 harm_wave = 1.0 + 0.25 * audio_mid * math.sin(self.dna['harmonic_nodes'] * theta + t * 4.0)
                 px = cx + math.cos(theta) * sz * squash_x * harm_wave
                 py = cy + math.sin(theta) * sz * squash_y * harm_wave
@@ -1093,7 +1182,6 @@ class AudioParticleFluidEngine:
             irad = max(1, int(sz * (0.6 + 0.5 * sub_bass)))
             thick = max(1, int(sz * 0.25 * (1.0 + audio_high)))
             cv2.circle(canvas, (int(cx), int(cy)), irad, color, thick, lineType=cv2.LINE_AA)
-            # 伴隨公轉的量子衛星節點
             sat_ang = rot * 2.5
             sat_rad = irad * (1.5 + 0.4 * audio_high)
             sx = int(cx + math.cos(sat_ang) * sat_rad)
@@ -1117,7 +1205,96 @@ class AudioParticleFluidEngine:
             cv2.fillPoly(canvas, poly_np, color, lineType=cv2.LINE_AA)
             cv2.polylines(canvas, poly_np, True, (255, 255, 255), 1, lineType=cv2.LINE_AA)
 
-        # 5. 沃羅諾伊晶胞 / 超弦動態發光纖維 (預設高品質形變)
+        # 5. 銳角彈道金屬/碎玻璃破片 (BallisticShrapnel - Hard Techno / Industrial 專屬)
+        elif fam == 'BallisticShrapnel':
+            vel_ang = math.atan2(vy, vx) if (abs(vx) + abs(vy) > 1e-2) else rot
+            stretch = 1.6 + 1.4 * beat_energy + 0.8 * audio_high
+            p1 = [int(cx + math.cos(vel_ang) * sz * stretch), int(cy + math.sin(vel_ang) * sz * stretch)]
+            p2 = [int(cx + math.cos(vel_ang + 2.3) * sz * 0.55), int(cy + math.sin(vel_ang + 2.3) * sz * 0.55)]
+            p3 = [int(cx - math.cos(vel_ang) * sz * 0.7), int(cy - math.sin(vel_ang) * sz * 0.7)]
+            p4 = [int(cx + math.cos(vel_ang - 2.4) * sz * 0.45), int(cy + math.sin(vel_ang - 2.4) * sz * 0.45)]
+            poly_np = np.array([[p1, p2, p3, p4]], dtype=np.int32)
+            cv2.fillPoly(canvas, poly_np, color, lineType=cv2.LINE_AA)
+            cv2.polylines(canvas, poly_np, True, (250, 250, 255), 1, lineType=cv2.LINE_AA)
+
+        # 6. 雷射向量準星節點 (LaserVectorNode - 高對比十字靶標與軌跡尾線)
+        elif fam == 'LaserVectorNode':
+            arm = max(3, int(sz * (0.9 + 0.8 * audio_high)))
+            icx, icy = int(cx), int(cy)
+            bright_col = tuple(min(255, int(c * 1.4 + 40)) for c in color)
+            cv2.line(canvas, (icx - arm, icy), (icx + arm, icy), bright_col, 1, lineType=cv2.LINE_AA)
+            cv2.line(canvas, (icx, icy - arm), (icx, icy + arm), bright_col, 1, lineType=cv2.LINE_AA)
+            box_r = max(2, int(sz * 0.38))
+            cv2.rectangle(canvas, (icx - box_r, icy - box_r), (icx + box_r, icy + box_r), color, 1, lineType=cv2.LINE_AA)
+            tail_x = int(cx - vx * 2.5)
+            tail_y = int(cy - vy * 2.5)
+            cv2.line(canvas, (icx, icy), (tail_x, tail_y), color, 1, lineType=cv2.LINE_AA)
+
+        # 7. 深海生物發光水母傘狀體 (BioluminescentMedusa - 傘狀收縮與觸手波動)
+        elif fam == 'BioluminescentMedusa':
+            bell_r = max(3, int(sz * (0.85 + 0.35 * math.sin(t * 5.0 + sub_bass * 3.0))))
+            pts = []
+            for i in range(9):
+                ang = rot - math.pi * 0.85 + (i / 8.0) * (math.pi * 1.7)
+                px = cx + math.cos(ang) * bell_r
+                py = cy + math.sin(ang) * bell_r * 0.7
+                pts.append([int(px), int(py)])
+            poly_np = np.array([pts], dtype=np.int32)
+            cv2.fillPoly(canvas, poly_np, color, lineType=cv2.LINE_AA)
+            for k in (-0.4, 0.0, 0.4):
+                tx = int(cx + math.sin(rot + k) * bell_r * 0.5 + math.sin(t * 6.0 + k * 4.0) * sz * 0.35)
+                ty = int(cy + bell_r * 1.25)
+                cv2.line(canvas, (int(cx), int(cy)), (tx, ty), color, 1, lineType=cv2.LINE_AA)
+
+        # 8. 磁流體順磁針 (FerroMagneticNeedle - 順應速度切線拉伸的尖銳磁針)
+        elif fam == 'FerroMagneticNeedle':
+            tang = math.atan2(vy, vx) if (abs(vx) + abs(vy) > 1e-2) else rot
+            len_a = sz * (1.5 + 1.2 * sub_bass)
+            wid_b = max(2.0, sz * 0.28)
+            tip_f = [int(cx + math.cos(tang) * len_a), int(cy + math.sin(tang) * len_a)]
+            side_l = [int(cx + math.cos(tang + math.pi * 0.5) * wid_b), int(cy + math.sin(tang + math.pi * 0.5) * wid_b)]
+            tip_b = [int(cx - math.cos(tang) * len_a * 0.55), int(cy - math.sin(tang) * len_a * 0.55)]
+            side_r = [int(cx + math.cos(tang - math.pi * 0.5) * wid_b), int(cy + math.sin(tang - math.pi * 0.5) * wid_b)]
+            poly_np = np.array([[tip_f, side_l, tip_b, side_r]], dtype=np.int32)
+            cv2.fillPoly(canvas, poly_np, color, lineType=cv2.LINE_AA)
+
+        # 9. 神聖曼陀羅蓮花瓣 (SacredMandalaPetal - 隨和弦諧波張合的多層對稱花瓣)
+        elif fam == 'SacredMandalaPetal':
+            petals = max(4, sym_n)
+            num_pts = petals * 3
+            pts = []
+            for i in range(num_pts):
+                theta = rot + (i * math.tau / num_pts)
+                petal_env = abs(math.sin(petals * theta * 0.5))
+                r_p = sz * (0.45 + (0.85 + 0.5 * audio_mid) * petal_env)
+                pts.append([int(cx + math.cos(theta) * r_p), int(cy + math.sin(theta) * r_p)])
+            poly_np = np.array([pts], dtype=np.int32)
+            cv2.fillPoly(canvas, poly_np, color, lineType=cv2.LINE_AA)
+            cv2.circle(canvas, (int(cx), int(cy)), max(2, int(sz * 0.25)), (245, 245, 255), -1, lineType=cv2.LINE_AA)
+
+        # 10. 聲學空化氣泡半月板環 (BubbleMeniscusRing - 菲涅耳邊緣高光與偏心反光點)
+        elif fam == 'BubbleMeniscusRing':
+            brad = max(2, int(sz * (0.75 + 0.45 * sub_bass)))
+            icx, icy = int(cx), int(cy)
+            rim_col = tuple(min(255, int(c * 1.3 + 30)) for c in color)
+            cv2.circle(canvas, (icx, icy), brad, rim_col, max(1, int(sz * 0.14)), lineType=cv2.LINE_AA)
+            hl_x = int(cx - brad * 0.35 * math.cos(rot))
+            hl_y = int(cy - brad * 0.35 * math.sin(rot))
+            cv2.circle(canvas, (hl_x, hl_y), max(1, int(brad * 0.22)), (250, 252, 255), -1, lineType=cv2.LINE_AA)
+
+        # 11. 星雲超弦發光纖維 (CosmicFilament)
+        elif fam == 'CosmicFilament':
+            num_pts = 10
+            pts = []
+            for i in range(num_pts):
+                frac = (i / float(num_pts - 1)) - 0.5
+                fx = cx + math.cos(rot) * frac * sz * 2.4 - math.sin(rot) * math.sin(frac * 6.0 + t * 5.0) * sz * 0.45
+                fy = cy + math.sin(rot) * frac * sz * 2.4 + math.cos(rot) * math.sin(frac * 6.0 + t * 5.0) * sz * 0.45
+                pts.append([int(fx), int(fy)])
+            poly_np = np.array([pts], dtype=np.int32)
+            cv2.polylines(canvas, poly_np, False, color, max(1, int(sz * 0.18)), lineType=cv2.LINE_AA)
+
+        # 12. 沃羅諾伊晶胞拓撲 (MetamorphicVoronoi & Default)
         else:
             num_pts = 8
             pts = []
@@ -1146,13 +1323,15 @@ class AudioParticleFluidEngine:
 
 
 class FluidSimulator:
-    """基於渦流場（Vortex Field）的高效即時流體平流模擬器 (具備低頻向量場降採樣與網格快取加速)"""
+    """基於多模態渦流場（Multi-Mode Vortex Field: Swirl / Leapfrog Dipole / Radial Shock / Kelvin Shear）的高效即時流體平流模擬器"""
+    VORTEX_MODES = ['GaussianSwirl', 'LeapfrogDipole', 'RadialShockRing', 'ShearKelvinWave']
+
     def __init__(self):
         self.vortices = [] 
         self._grid_cache = None
         self._low_grid_cache = None
 
-    def update_and_apply(self, img_np, t, is_beat, beat_energy, fluid_scale=1.0, spectral_centroid=0.2):
+    def update_and_apply(self, img_np, t, is_beat, beat_energy, fluid_scale=1.0, spectral_centroid=0.2, vortex_mode=None):
         new_vortices = []
         for v in self.vortices:
             v[4] -= 0.03
@@ -1160,12 +1339,13 @@ class FluidSimulator:
                 new_vortices.append(v)
         self.vortices = new_vortices
 
-        if is_beat and len(self.vortices) < 4:
+        if is_beat and len(self.vortices) < 5:
             cx = random.uniform(0.2, 0.8)
             cy = random.uniform(0.2, 0.8)
             rad = random.uniform(0.15, 0.3)
             strength = random.choice([-60.0, 60.0]) * (0.4 + 0.6 * beat_energy)
-            self.vortices.append([cx, cy, rad, strength, 1.0])
+            v_mode = int(vortex_mode) if vortex_mode is not None else random.randint(0, 3)
+            self.vortices.append([cx, cy, rad, strength, 1.0, v_mode])
 
         if not self.vortices or cv2 is None:
             return img_np
@@ -1189,20 +1369,39 @@ class FluidSimulator:
                 dy_low = np.zeros_like(y_low)
 
                 min_dim_low = min(dw, dh)
-                for cx_r, cy_r, rad_r, strength, life in self.vortices:
+                for v_entry in self.vortices:
+                    cx_r, cy_r, rad_r, strength, life = v_entry[:5]
+                    v_mode = v_entry[5] if len(v_entry) > 5 else 0
                     cx_l = cx_r * dw
                     cy_l = cy_r * dh
-                    rad_l = (rad_r * fluid_scale) * min_dim_low
+                    rad_l = max(4.0, (rad_r * fluid_scale) * min_dim_low)
                     v_str_l = (strength / scale_x) * (1.0 + spectral_centroid * 0.5)
 
                     rx_l = x_low - cx_l
                     ry_l = y_low - cy_l
                     r2_l = rx_l * rx_l + ry_l * ry_l
-                    dist_l = np.sqrt(r2_l)
-
+                    dist_l = np.sqrt(r2_l) + 1.0
                     factor_l = np.exp(-r2_l / (2.0 * rad_l * rad_l + 1e-5)) * v_str_l * life
-                    dx_low += (-ry_l / (dist_l + 1.0)) * factor_l
-                    dy_low += (rx_l / (dist_l + 1.0)) * factor_l
+
+                    if v_mode == 1:  # LeapfrogDipole (雙極反向渦環對偶)
+                        sep = rad_l * 0.45
+                        ry_p = ry_l - sep
+                        ry_m = ry_l + sep
+                        f_p = np.exp(-(rx_l * rx_l + ry_p * ry_p) / (rad_l * rad_l + 1e-5)) * v_str_l * life
+                        f_m = np.exp(-(rx_l * rx_l + ry_m * ry_m) / (rad_l * rad_l + 1e-5)) * v_str_l * life
+                        dx_low += (-ry_p / dist_l) * f_p + (ry_m / dist_l) * f_m
+                        dy_low += (rx_l / dist_l) * (f_p - f_m)
+                    elif v_mode == 2:  # RadialShockRing (重低音徑向呼吸激波環)
+                        ring_wave = np.sin(dist_l / max(2.0, rad_l * 0.35) - t * 6.0) * factor_l
+                        dx_low += (rx_l / dist_l) * ring_wave
+                        dy_low += (ry_l / dist_l) * ring_wave
+                    elif v_mode == 3:  # ShearKelvinWave (開爾文剪切捲浪)
+                        shear = np.tanh(ry_l / max(2.0, rad_l * 0.4)) * factor_l
+                        dx_low += shear
+                        dy_low += np.sin(rx_l / max(2.0, rad_l * 0.35) + t * 4.0) * factor_l * 0.65
+                    else:  # GaussianSwirl
+                        dx_low += (-ry_l / dist_l) * factor_l
+                        dy_low += (rx_l / dist_l) * factor_l
 
                 # 雙線性上採樣向量位移場
                 dx = cv2.resize(dx_low * scale_x, (w, h), interpolation=cv2.INTER_LINEAR)
@@ -1225,18 +1424,37 @@ class FluidSimulator:
                 dy = np.zeros_like(y)
 
                 min_dim = min(w, h)
-                for cx_r, cy_r, rad_r, strength, life in self.vortices:
+                for v_entry in self.vortices:
+                    cx_r, cy_r, rad_r, strength, life = v_entry[:5]
+                    v_mode = v_entry[5] if len(v_entry) > 5 else 0
                     cx, cy = cx_r * w, cy_r * h
-                    rad = (rad_r * fluid_scale) * min_dim
+                    rad = max(6.0, (rad_r * fluid_scale) * min_dim)
                     v_strength = strength * (1.0 + spectral_centroid * 0.5)
                     
                     rx, ry = x - cx, y - cy
-                    r2 = rx*rx + ry*ry
-                    dist = np.sqrt(r2)
-                    
+                    r2 = rx * rx + ry * ry
+                    dist = np.sqrt(r2) + 1.0
                     factor = np.exp(-r2 / (2.0 * rad * rad + 1e-5)) * v_strength * life
-                    dx += (-ry / (dist + 1.0)) * factor
-                    dy += (rx / (dist + 1.0)) * factor
+
+                    if v_mode == 1:  # LeapfrogDipole
+                        sep = rad * 0.45
+                        ry_p = ry - sep
+                        ry_m = ry + sep
+                        f_p = np.exp(-(rx * rx + ry_p * ry_p) / (rad * rad + 1e-5)) * v_strength * life
+                        f_m = np.exp(-(rx * rx + ry_m * ry_m) / (rad * rad + 1e-5)) * v_strength * life
+                        dx += (-ry_p / dist) * f_p + (ry_m / dist) * f_m
+                        dy += (rx / dist) * (f_p - f_m)
+                    elif v_mode == 2:  # RadialShockRing
+                        ring_wave = np.sin(dist / max(2.0, rad * 0.35) - t * 6.0) * factor
+                        dx += (rx / dist) * ring_wave
+                        dy += (ry / dist) * ring_wave
+                    elif v_mode == 3:  # ShearKelvinWave
+                        shear = np.tanh(ry / max(2.0, rad * 0.4)) * factor
+                        dx += shear
+                        dy += np.sin(rx / max(2.0, rad * 0.35) + t * 4.0) * factor * 0.65
+                    else:  # GaussianSwirl
+                        dx += (-ry / dist) * factor
+                        dy += (rx / dist) * factor
 
                 map_x = x + dx
                 map_y = y + dy
@@ -1323,13 +1541,22 @@ class PostProcessor:
             'gravitational_lensing': 0.0, 'acid_curl_fluid': 0.0,
             'strobe_chroma_invert': 0.0, 'cyber_wireframe_lidar': 0.0,
             'sine_terrain_displacement': 0.0, 'quantum_tunneling': 0.0,
-            'prismatic_refraction_prism': 0.0, 'magnetic_field_lines': 0.0
+            'prismatic_refraction_prism': 0.0, 'magnetic_field_lines': 0.0,
+            # 🌟 Row 9: 12 大對抗式會議決議物理光學與數碼拓撲解構特效矩陣 (SOTA 2026 Row 9 Matrix)
+            'anisotropic_kuwahara_flow': 0.0, 'photochemical_halation_weave': 0.0,
+            'thin_film_iridescence': 0.0, 'anamorphic_streak_flare': 0.0,
+            'birefringence_stress_glass': 0.0, 'schlieren_thermal_refraction': 0.0,
+            'quadtree_adaptive_subdivision': 0.0, 'jfa_geodesic_contour': 0.0,
+            'bayer_brutalist_dither': 0.0, 'ntsc_yiq_chroma_crawl': 0.0,
+            'optical_flow_codec_mosh': 0.0, 'cyclic_cellular_automata': 0.0,
+            # 🌟 Row 10: 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效矩陣 (SOTA 2026 Row 10 Particle/Fluid Matrix)
+            'physarum_slime_network': 0.0, 'kelvin_helmholtz_billows': 0.0,
+            'rayleigh_taylor_plumes': 0.0, 'karman_vortex_street': 0.0,
+            'particle_lenia_life': 0.0, 'boids_flocking_murmuration': 0.0,
+            'aizawa_attractor_stream': 0.0, 'leapfrog_vortex_rings': 0.0,
+            'acoustic_cavitation_bubbles': 0.0, 'ballistic_laser_shrapnel': 0.0,
+            'marangoni_tears_flow': 0.0, 'chladni_sand_aggregation': 0.0
         }
-
-        # Time-Vessel Matrix (走馬燈時間卷軸矩陣，滾動歷史緩衝區，預設 2 秒 @ 30fps，16 個特徵維度)
-        self.time_vessel_size = 60
-        self.time_vessel_dim = 16
-        self.time_vessel = np.zeros((self.time_vessel_size, self.time_vessel_dim), dtype=np.float32)
 
         # 歌曲專屬隨機引擎初始化
         self.seed_string = seed_string
@@ -1345,11 +1572,11 @@ class PostProcessor:
             'techno', 'electronic', 'dance', 'acid', 'dnb', 'dubstep', 'house',
             'idm', 'edm', 'dub_techno', 'hard_techno', 'trance', 'synthwave'
         ))
-        # ⚡ Hard Techno 追求冷硬幾何、雷射與高對比，徹底封殺黏稠有機流體與粒子群！
+        # ⚡ Hard Techno 啟用專屬無黏滯、超高速彈道/雷射幾何碎裂粒子模式 (is_hard_techno=True)！
         if is_hard_techno:
-            self.audio_particle_fluid = None
+            self.audio_particle_fluid = AudioParticleFluidEngine(seed_string=seed_string, is_hard_techno=True)
         elif is_electronic_genre or self.rng.random() < 0.40:
-            self.audio_particle_fluid = AudioParticleFluidEngine(seed_string=seed_string)
+            self.audio_particle_fluid = AudioParticleFluidEngine(seed_string=seed_string, is_hard_techno=False)
         else:
             self.audio_particle_fluid = None
 
@@ -1357,7 +1584,7 @@ class PostProcessor:
         self.camera_rig = ProceduralCameraRig(rng=self.rng, is_hard_techno=is_hard_techno)
         self._recent_beat_fx_window = collections.deque(maxlen=8)
 
-        # 視覺美學主題風格包 (擴充升級至 13 大獨立美學風格池，注入 Hard Techno 專屬 IndustrialMonolith)
+        # 視覺美學主題風格包 (擴充升級至 13 大獨立美學風格池，注入 Hard Techno 專屬 IndustrialMonolith 與 Row 9/10 24大特效)
         self.theme_pools = {
             'IndustrialMonolith': [
                 'strobe_chroma_invert', 'cyber_wireframe_lidar', 'scanline_glitch', 'photocopy_smear',
@@ -1366,7 +1593,10 @@ class PostProcessor:
                 'magnetic_field_lines', 'sine_terrain_displacement', 'phase_slit', 'centroid_glitch',
                 'frame_drop', 'retro_degradation', 'blueprint_edge', 'point_cloud_depth',
                 'tape_head_drag', 'lowpass_muffle', 'hyper_dimensional_fold', 'matrix_ascii',
-                'voronoi_shatter', 'pixel_sort', 'spectral_fractal_shear', 'thermal_vision'
+                'voronoi_shatter', 'pixel_sort', 'spectral_fractal_shear', 'thermal_vision',
+                'quadtree_adaptive_subdivision', 'bayer_brutalist_dither', 'jfa_geodesic_contour',
+                'schlieren_thermal_refraction', 'optical_flow_codec_mosh',
+                'ballistic_laser_shrapnel', 'karman_vortex_street', 'chladni_sand_aggregation'
             ],
             'CyberGlitch': [
                 'data_mosh', 'pixel_sort', 'hologram_glitch', 'scanline_glitch', 'matrix_ascii',
@@ -1374,62 +1604,95 @@ class PostProcessor:
                 'ocular_tremor', 'quantum_decoherence', 'huffman_entropy_collapse', 'spectral_fractal_shear',
                 'delaunay_voronoi_mesh', 'cyber_wireframe_lidar', 'quantum_tunneling',
                 'strobe_chroma_invert', 'dynamic_mosaic', 'hyper_dimensional_fold', 'synthwave_grid_scan',
-                'sine_terrain_displacement', 'magnetic_field_lines'
+                'sine_terrain_displacement', 'magnetic_field_lines',
+                'quadtree_adaptive_subdivision', 'jfa_geodesic_contour', 'ntsc_yiq_chroma_crawl',
+                'optical_flow_codec_mosh', 'anamorphic_streak_flare',
+                'ballistic_laser_shrapnel', 'aizawa_attractor_stream', 'boids_flocking_murmuration'
             ],
             'RetroAnalog': [
                 'retro_degradation', 'vector_scan', 'frame_drop', 'handheld_camera', 'stylized_fade',
                 'photocopy_smear', 'blueprint_edge', 'lowpass_muffle', 'tape_head_drag', 'film_burn',
                 'scanline_glitch', 'vignette_pulse', 'lens_defocus', 'synthwave_grid_scan',
-                'slit_scan_time_warp', 'magnetic_field_lines', 'vector_scope', 'data_mosh'
+                'slit_scan_time_warp', 'magnetic_field_lines', 'vector_scope', 'data_mosh',
+                'photochemical_halation_weave', 'ntsc_yiq_chroma_crawl', 'bayer_brutalist_dither',
+                'anamorphic_streak_flare', 'marangoni_tears_flow', 'chladni_sand_aggregation'
             ],
             'DreamyArtistic': [
                 'glow_illumination', 'kuwahara_paint', 'temporal_feedback', 'sedimentation', 'fluid_noise',
                 'collage_cutout', 'point_cloud_depth', 'voronoi_shatter', 'lens_defocus', 'latent_hallucination',
                 'ambient_dsp', 'vignette_pulse', 'turing_pattern', 'volumetric_caustics',
-                'prismatic_refraction_prism', 'reaction_diffusion_growth'
+                'prismatic_refraction_prism', 'reaction_diffusion_growth',
+                'anisotropic_kuwahara_flow', 'photochemical_halation_weave', 'thin_film_iridescence',
+                'anamorphic_streak_flare', 'birefringence_stress_glass',
+                'kelvin_helmholtz_billows', 'boids_flocking_murmuration', 'marangoni_tears_flow',
+                'acoustic_cavitation_bubbles', 'particle_lenia_life'
             ],
             'Psychedelic': [
                 'color_spectral', 'thermal_vision', 'kaleidoscope', 'spatial_warping', 'infinity_tunnel',
                 'thermal_infrared', 'latent_hallucination', 'chromatic_radial_zoom', 'volumetric_caustics', 'dolly_zoom',
                 'clifford_torus', 'reaction_diffusion', 'ferrofluid_spikes', 'zoom_pulse',
-                'hyper_dimensional_fold', 'acid_curl_fluid'
+                'hyper_dimensional_fold', 'acid_curl_fluid',
+                'thin_film_iridescence', 'birefringence_stress_glass', 'cyclic_cellular_automata',
+                'anisotropic_kuwahara_flow', 'jfa_geodesic_contour',
+                'rayleigh_taylor_plumes', 'particle_lenia_life', 'aizawa_attractor_stream',
+                'leapfrog_vortex_rings', 'physarum_slime_network'
             ],
             'DigitalPixel': [
                 'dynamic_mosaic', 'pixel_art', 'zoom_pulse', 'temporal_fractal', 'dolly_zoom',
                 'ascii_cyber_matrix', 'voronoi_shatter', 'holographic_moire', 'huffman_entropy_collapse', 'spectral_fractal_shear',
                 'matrix_ascii', 'scanline_glitch', 'synthwave_grid_scan', 'pixel_sort', 'data_mosh',
-                'delaunay_voronoi_mesh', 'cyber_wireframe_lidar', 'strobe_chroma_invert'
+                'delaunay_voronoi_mesh', 'cyber_wireframe_lidar', 'strobe_chroma_invert',
+                'quadtree_adaptive_subdivision', 'bayer_brutalist_dither', 'optical_flow_codec_mosh',
+                'cyclic_cellular_automata', 'ntsc_yiq_chroma_crawl',
+                'chladni_sand_aggregation', 'ballistic_laser_shrapnel', 'boids_flocking_murmuration'
             ],
             'AcidPsychedelic': [
                 'reaction_diffusion', 'color_spectral', 'infinity_tunnel', 'turing_pattern', 'vector_scan',
                 'spatial_warping', 'hologram_glitch', 'chromatic_radial_zoom', 'chladni_cymatics', 'spectral_fractal_shear',
                 'ferrofluid_spikes', 'quantum_decoherence', 'thermal_vision', 'phase_slit',
-                'acid_curl_fluid', 'reaction_diffusion_growth', 'strobe_chroma_invert'
+                'acid_curl_fluid', 'reaction_diffusion_growth', 'strobe_chroma_invert',
+                'thin_film_iridescence', 'cyclic_cellular_automata', 'jfa_geodesic_contour',
+                'birefringence_stress_glass', 'schlieren_thermal_refraction',
+                'physarum_slime_network', 'kelvin_helmholtz_billows', 'rayleigh_taylor_plumes',
+                'particle_lenia_life', 'leapfrog_vortex_rings'
             ],
             'BrutalistMonochrome': [
                 'blueprint_edge', 'photocopy_smear', 'frame_drop', 'matrix_ascii', 'lowpass_muffle',
                 'vector_scope', 'ascii_cyber_matrix', 'retro_degradation', 'film_burn', 'tape_head_drag',
                 'stylized_fade', 'vector_scan', 'tension_overlay', 'point_cloud_depth',
                 'magnetic_field_lines', 'sine_terrain_displacement', 'delaunay_voronoi_mesh',
-                'cyber_wireframe_lidar', 'scanline_glitch', 'voronoi_shatter', 'huffman_entropy_collapse'
+                'cyber_wireframe_lidar', 'scanline_glitch', 'voronoi_shatter', 'huffman_entropy_collapse',
+                'bayer_brutalist_dither', 'quadtree_adaptive_subdivision', 'schlieren_thermal_refraction',
+                'jfa_geodesic_contour', 'karman_vortex_street', 'chladni_sand_aggregation',
+                'ballistic_laser_shrapnel'
             ],
             'BioOrganicFluids': [
                 'reaction_diffusion', 'fluid_noise', 'sedimentation', 'chladni_cymatics', 'ferrofluid_spikes',
                 'turing_pattern', 'voronoi_shatter', 'volumetric_caustics', 'temporal_feedback', 'glow_illumination',
                 'clifford_torus', 'kuwahara_paint', 'ambient_dsp', 'color_spectral',
-                'reaction_diffusion_growth', 'acid_curl_fluid', 'magnetic_field_lines'
+                'reaction_diffusion_growth', 'acid_curl_fluid', 'magnetic_field_lines',
+                'anisotropic_kuwahara_flow', 'cyclic_cellular_automata', 'thin_film_iridescence',
+                'schlieren_thermal_refraction', 'physarum_slime_network', 'kelvin_helmholtz_billows',
+                'rayleigh_taylor_plumes', 'particle_lenia_life', 'boids_flocking_murmuration',
+                'acoustic_cavitation_bubbles', 'marangoni_tears_flow', 'leapfrog_vortex_rings'
             ],
             'OpticKinetic': [
                 'chromatic_radial_zoom', 'zoom_pulse', 'dolly_zoom', 'spatial_warping', 'infinity_tunnel',
                 'kaleidoscope', 'temporal_fractal', 'handheld_camera', 'voronoi_shatter', 'vector_scan',
                 'holographic_moire', 'phase_slit', 'dynamic_mosaic', 'centroid_glitch',
-                'hyper_dimensional_fold', 'slit_scan_time_warp', 'sine_terrain_displacement'
+                'hyper_dimensional_fold', 'slit_scan_time_warp', 'sine_terrain_displacement',
+                'anamorphic_streak_flare', 'jfa_geodesic_contour', 'birefringence_stress_glass',
+                'optical_flow_codec_mosh', 'karman_vortex_street', 'aizawa_attractor_stream',
+                'leapfrog_vortex_rings', 'chladni_sand_aggregation'
             ],
             'PrismaticRefraction': [
                 'volumetric_caustics', 'holographic_moire', 'clifford_torus', 'color_spectral', 'spectral_fractal_shear',
                 'quantum_decoherence', 'glow_illumination', 'point_cloud_depth', 'lens_defocus', 'latent_hallucination',
                 'chromatic_radial_zoom', 'infinity_tunnel', 'kaleidoscope', 'temporal_feedback',
-                'prismatic_refraction_prism', 'gravitational_lensing'
+                'prismatic_refraction_prism', 'gravitational_lensing',
+                'thin_film_iridescence', 'birefringence_stress_glass', 'anamorphic_streak_flare',
+                'schlieren_thermal_refraction', 'photochemical_halation_weave',
+                'acoustic_cavitation_bubbles', 'marangoni_tears_flow', 'aizawa_attractor_stream'
             ],
             'HardcoreThermal': [
                 'thermal_vision', 'thermal_infrared', 'ocular_tremor', 'huffman_entropy_collapse', 'centroid_glitch',
@@ -1437,13 +1700,21 @@ class PostProcessor:
                 'dynamic_mosaic', 'spectral_fractal_shear', 'quantum_decoherence', 'film_burn',
                 'strobe_chroma_invert', 'gravitational_lensing', 'hyper_dimensional_fold',
                 'chromatic_radial_zoom', 'vector_scan', 'sine_terrain_displacement', 'cyber_wireframe_lidar',
-                'delaunay_voronoi_mesh', 'slit_scan_time_warp'
+                'delaunay_voronoi_mesh', 'slit_scan_time_warp',
+                'schlieren_thermal_refraction', 'bayer_brutalist_dither', 'optical_flow_codec_mosh',
+                'quadtree_adaptive_subdivision', 'ntsc_yiq_chroma_crawl',
+                'rayleigh_taylor_plumes', 'karman_vortex_street', 'ballistic_laser_shrapnel',
+                'leapfrog_vortex_rings'
             ],
             'CosmicVoid': [
                 'point_cloud_depth', 'latent_hallucination', 'temporal_feedback', 'ambient_dsp', 'sedimentation',
                 'lowpass_muffle', 'lens_defocus', 'clifford_torus', 'turing_pattern', 'glow_illumination',
                 'vignette_pulse', 'temporal_fractal', 'kuwahara_paint', 'fluid_noise',
-                'gravitational_lensing', 'quantum_tunneling', 'slit_scan_time_warp'
+                'gravitational_lensing', 'quantum_tunneling', 'slit_scan_time_warp',
+                'anamorphic_streak_flare', 'photochemical_halation_weave', 'thin_film_iridescence',
+                'anisotropic_kuwahara_flow', 'birefringence_stress_glass',
+                'physarum_slime_network', 'kelvin_helmholtz_billows', 'boids_flocking_murmuration',
+                'aizawa_attractor_stream', 'particle_lenia_life', 'acoustic_cavitation_bubbles'
             ]
         }
         self._all_pool_effects = set(fx for pool in self.theme_pools.values() for fx in pool)
@@ -1472,7 +1743,9 @@ class PostProcessor:
         ambient_forbidden_fx = {
             'thermal_vision', 'thermal_infrared', 'strobe_chroma_invert', 'color_spectral',
             'acid_curl_fluid', 'pixel_sort', 'film_burn', 'synthwave_grid_scan',
-            'ascii_cyber_matrix', 'huffman_entropy_collapse', 'centroid_glitch', 'ocular_tremor'
+            'ascii_cyber_matrix', 'huffman_entropy_collapse', 'centroid_glitch', 'ocular_tremor',
+            'bayer_brutalist_dither', 'ntsc_yiq_chroma_crawl', 'optical_flow_codec_mosh',
+            'quadtree_adaptive_subdivision', 'ballistic_laser_shrapnel'
         }
 
         # 讀取持久化跨曲目特效歷史（確保單曲渲染或跨天批次皆具備主題去重記憶，記憶深度 50 首）
@@ -1522,7 +1795,15 @@ class PostProcessor:
                     if fx in ('hyper_dimensional_fold', 'reaction_diffusion_growth', 'delaunay_voronoi_mesh',
                               'slit_scan_time_warp', 'gravitational_lensing', 'acid_curl_fluid',
                               'strobe_chroma_invert', 'cyber_wireframe_lidar', 'sine_terrain_displacement',
-                              'quantum_tunneling', 'prismatic_refraction_prism', 'magnetic_field_lines'):
+                              'quantum_tunneling', 'prismatic_refraction_prism', 'magnetic_field_lines',
+                              'anisotropic_kuwahara_flow', 'photochemical_halation_weave', 'thin_film_iridescence',
+                              'anamorphic_streak_flare', 'birefringence_stress_glass', 'schlieren_thermal_refraction',
+                              'quadtree_adaptive_subdivision', 'jfa_geodesic_contour', 'bayer_brutalist_dither',
+                              'ntsc_yiq_chroma_crawl', 'optical_flow_codec_mosh', 'cyclic_cellular_automata',
+                              'physarum_slime_network', 'kelvin_helmholtz_billows', 'rayleigh_taylor_plumes',
+                              'karman_vortex_street', 'particle_lenia_life', 'boids_flocking_murmuration',
+                              'aizawa_attractor_stream', 'leapfrog_vortex_rings', 'acoustic_cavitation_bubbles',
+                              'ballistic_laser_shrapnel', 'marangoni_tears_flow', 'chladni_sand_aggregation'):
                         w *= 1.25
                     weights.append(max(0.001, w))
                 total_w = sum(weights)
@@ -1611,7 +1892,7 @@ class PostProcessor:
         if self._grid_cache is not None and self._grid_cache[0] == (w, h) and len(self._grid_cache) == 5:
             return self._grid_cache[1], self._grid_cache[2], self._grid_cache[3], self._grid_cache[4]
 
-        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        x, y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
         x_norm = ((x - w * 0.5) / (w * 0.5)).astype(np.float32)
         y_norm = ((y - h * 0.5) / (h * 0.5)).astype(np.float32)
         self._grid_cache = ((w, h), x, y, x_norm, y_norm)
@@ -1845,6 +2126,8 @@ class PostProcessor:
         if is_beat:
             if fx_prob <= 0.001:
                 effective_prob = 0.0
+            elif not getattr(self, '_intra_song_fx_history', None) and beat_energy >= 0.8 and fx_prob >= 0.25:
+                effective_prob = 1.0
             else:
                 effective_prob = min(0.95, fx_prob * (0.65 + 0.55 * beat_energy))
             if effective_prob > 0.0 and self.rng.random() < effective_prob:
@@ -1852,32 +2135,39 @@ class PostProcessor:
                 is_climax = any(s in sec_lower_name for s in ('drop', 'chorus'))
                 is_buildup = 'build' in sec_lower_name
 
-                # 定義全 68 大特效的聲學驅動歸屬分類（覆蓋全部 8 大排前沿幾何/拓撲特效）
+                # 定義全 92 大特效的聲學驅動歸屬分類（覆蓋全部 10 大排前沿光學/幾何/拓撲/流體/粒子特效）
                 FX_BASS_DRIVEN = {
                     'spatial_warping', 'fluid_noise', 'dynamic_mosaic', 'zoom_pulse',
                     'turing_pattern', 'infinity_tunnel', 'chromatic_radial_zoom',
                     'voronoi_shatter', 'ferrofluid_spikes', 'chladni_cymatics', 'tape_head_drag',
-                    'hyper_dimensional_fold', 'gravitational_lensing', 'sine_terrain_displacement', 'magnetic_field_lines'
+                    'hyper_dimensional_fold', 'gravitational_lensing', 'sine_terrain_displacement', 'magnetic_field_lines',
+                    'birefringence_stress_glass', 'schlieren_thermal_refraction', 'cyclic_cellular_automata',
+                    'kelvin_helmholtz_billows', 'rayleigh_taylor_plumes', 'leapfrog_vortex_rings', 'acoustic_cavitation_bubbles'
                 }
                 FX_PERC_DRIVEN = {
                     'pixel_sort', 'data_mosh', 'scanline_glitch', 'hologram_glitch',
                     'ascii_cyber_matrix', 'matrix_ascii', 'centroid_glitch', 'vector_scan',
                     'holographic_moire', 'quantum_decoherence', 'huffman_entropy_collapse',
                     'spectral_fractal_shear', 'ocular_tremor', 'photocopy_smear',
-                    'delaunay_voronoi_mesh', 'strobe_chroma_invert', 'cyber_wireframe_lidar', 'quantum_tunneling'
+                    'delaunay_voronoi_mesh', 'strobe_chroma_invert', 'cyber_wireframe_lidar', 'quantum_tunneling',
+                    'quadtree_adaptive_subdivision', 'jfa_geodesic_contour', 'bayer_brutalist_dither', 'optical_flow_codec_mosh',
+                    'karman_vortex_street', 'ballistic_laser_shrapnel', 'chladni_sand_aggregation'
                 }
                 FX_ETHEREAL_DRIVEN = {
                     'glow_illumination', 'temporal_feedback', 'sedimentation',
                     'point_cloud_depth', 'vector_scope', 'lowpass_muffle', 'blueprint_edge',
                     'film_burn', 'temporal_fractal', 'ambient_dsp', 'volumetric_caustics',
                     'latent_hallucination', 'kuwahara_paint', 'lens_defocus', 'collage_cutout',
-                    'color_spectral', 'prismatic_refraction_prism', 'reaction_diffusion_growth'
+                    'color_spectral', 'prismatic_refraction_prism', 'reaction_diffusion_growth',
+                    'anisotropic_kuwahara_flow', 'photochemical_halation_weave', 'thin_film_iridescence', 'anamorphic_streak_flare',
+                    'physarum_slime_network', 'particle_lenia_life', 'marangoni_tears_flow'
                 }
                 FX_SPATIAL_DRIVEN = {
                     'phase_slit', 'clifford_torus', 'kaleidoscope', 'synthwave_grid_scan',
                     'dolly_zoom', 'thermal_vision', 'thermal_infrared', 'reaction_diffusion',
                     'pixel_art', 'handheld_camera', 'frame_drop', 'vignette_pulse', 'tension_overlay',
-                    'slit_scan_time_warp', 'acid_curl_fluid'
+                    'slit_scan_time_warp', 'acid_curl_fluid', 'ntsc_yiq_chroma_crawl',
+                    'boids_flocking_murmuration', 'aizawa_attractor_stream'
                 }
 
                 # 🌟 60/40 動態平衡律調度引擎 (60% 核心 Signature 靈魂錨定 + 40% 歌曲專屬 Accent 輪替)
@@ -1988,7 +2278,8 @@ class PostProcessor:
                     'pixel_sort', 'data_mosh', 'phase_slit', 'quantum_decoherence',
                     'huffman_entropy_collapse', 'spectral_fractal_shear', 'centroid_glitch',
                     'spatial_warping', 'scanline_glitch', 'voronoi_shatter', 'ocular_tremor',
-                    'strobe_chroma_invert', 'hyper_dimensional_fold', 'delaunay_voronoi_mesh'
+                    'strobe_chroma_invert', 'hyper_dimensional_fold', 'delaunay_voronoi_mesh',
+                    'bayer_brutalist_dither', 'optical_flow_codec_mosh', 'quadtree_adaptive_subdivision'
                 }
                 selected_set = set(selected)
                 for fx_name in selected_set:
@@ -2006,16 +2297,7 @@ class PostProcessor:
                 self._recent_beat_fx_window.append(selected_set)
                 self._last_beat_triggered_fx = selected_set
 
-        # 5. 分鏡與時間容器更新
-        curr_feats = np.array([
-            smoothed_sub_bass, smoothed_percussive, smoothed_roughness, smoothed_ethereal,
-            beat_energy, audio_feats.get('anticipation', 0.0), harmonic, chord_brightness,
-            stereo_width, spectral_centroid, audio_feats.get('tempo', 120.0) / 200.0,
-            silence_fade, fx_intensity, 0.5 + 0.5 * math.sin(t), 0.5 + 0.5 * math.cos(t * 1.5), 0.0
-        ], dtype=np.float32)
-        self.time_vessel = np.roll(self.time_vessel, -1, axis=0)
-        self.time_vessel[-1, :] = curr_feats
-
+        # 5. 分鏡與特徵遮罩更新
         self.feature_mask = self._get_audio_feature_mask(
             w, h, audio_feats, smoothed_sub_bass, smoothed_percussive,
             smoothed_roughness, smoothed_ethereal, beat_energy,
@@ -2134,6 +2416,34 @@ class PostProcessor:
         m_vignette = base_mult * (anticipation_factor * 1.2 + beat_phase * 0.5)
         m_tension = base_mult * (0.5 + smoothed_roughness * 0.5)
 
+        # 🌟 Row 9: 12 大對抗式會議決議物理光學與數碼拓撲解構特效乘數
+        m_anisokuwahara = base_mult * (smoothed_ethereal * 1.4 + harmonic * 0.8)
+        m_halation = base_mult * (chord_brightness * 1.2 + smoothed_sub_bass * 0.8 + smoothed_ethereal * 0.6)
+        m_thinfilm = base_mult * (smoothed_ethereal * 1.3 + spectral_centroid * 0.9)
+        m_anamorphic = base_mult * (brilliance * 1.4 + beat_energy * 0.9)
+        m_birefringence = base_mult * (smoothed_sub_bass * 1.4 + stereo_width * 0.8)
+        m_schlieren = base_mult * (smoothed_sub_bass * 1.3 + turbulence * 0.9)
+        m_quadtree = base_mult * (smoothed_percussive * 1.4 + smoothed_roughness * 0.8)
+        m_jfacontour = base_mult * (smoothed_percussive * 1.3 + beat_energy * 0.9)
+        m_bayerdither = base_mult * (smoothed_roughness * 1.4 + beat_energy * 0.8)
+        m_yiqcrawl = base_mult * (spectral_centroid * 1.2 + smoothed_roughness * 0.9)
+        m_optmosh = base_mult * (turbulence * 1.4 + smoothed_percussive * 0.8)
+        m_cca = base_mult * (harmonic * 1.2 + smoothed_sub_bass * 0.9)
+
+        # 🌟 Row 10: 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效乘數
+        m_physarum = base_mult * (smoothed_ethereal * 1.3 + harmonic * 0.9)
+        m_khbillows = base_mult * (smoothed_sub_bass * 1.4 + turbulence * 0.8)
+        m_rtplumes = base_mult * (smoothed_sub_bass * 1.5 + beat_energy * 0.8)
+        m_karman = base_mult * (smoothed_percussive * 1.4 + smoothed_roughness * 0.8)
+        m_lenia = base_mult * (harmonic * 1.3 + smoothed_ethereal * 0.9)
+        m_boids = base_mult * (stereo_width * 1.3 + smoothed_percussive * 0.8)
+        m_aizawa = base_mult * (stereo_width * 1.4 + harmonic * 0.8)
+        m_leapfrog = base_mult * (smoothed_sub_bass * 1.5 + beat_energy * 0.9)
+        m_cavitation = base_mult * (smoothed_sub_bass * 1.4 + smoothed_percussive * 0.8)
+        m_shrapnel = base_mult * (smoothed_percussive * 1.5 + beat_energy * 0.9)
+        m_marangoni = base_mult * (smoothed_ethereal * 1.3 + chord_brightness * 0.9)
+        m_chladnisand = base_mult * (smoothed_percussive * 1.3 + harmonic * 0.9)
+
         # 乘以活躍狀態 (fx_active_states)
         m_dist *= self.fx_active_states['spatial_warping']
         m_fluid *= self.fx_active_states['fluid_noise']
@@ -2204,6 +2514,34 @@ class PostProcessor:
         m_centroidglitch *= self.fx_active_states['centroid_glitch']
         m_vignette *= self.fx_active_states['vignette_pulse']
         m_tension *= self.fx_active_states['tension_overlay']
+
+        # 🌟 Row 9 活躍狀態相乘
+        m_anisokuwahara *= self.fx_active_states['anisotropic_kuwahara_flow']
+        m_halation *= self.fx_active_states['photochemical_halation_weave']
+        m_thinfilm *= self.fx_active_states['thin_film_iridescence']
+        m_anamorphic *= self.fx_active_states['anamorphic_streak_flare']
+        m_birefringence *= self.fx_active_states['birefringence_stress_glass']
+        m_schlieren *= self.fx_active_states['schlieren_thermal_refraction']
+        m_quadtree *= self.fx_active_states['quadtree_adaptive_subdivision']
+        m_jfacontour *= self.fx_active_states['jfa_geodesic_contour']
+        m_bayerdither *= self.fx_active_states['bayer_brutalist_dither']
+        m_yiqcrawl *= self.fx_active_states['ntsc_yiq_chroma_crawl']
+        m_optmosh *= self.fx_active_states['optical_flow_codec_mosh']
+        m_cca *= self.fx_active_states['cyclic_cellular_automata']
+
+        # 🌟 Row 10 活躍狀態相乘
+        m_physarum *= self.fx_active_states['physarum_slime_network']
+        m_khbillows *= self.fx_active_states['kelvin_helmholtz_billows']
+        m_rtplumes *= self.fx_active_states['rayleigh_taylor_plumes']
+        m_karman *= self.fx_active_states['karman_vortex_street']
+        m_lenia *= self.fx_active_states['particle_lenia_life']
+        m_boids *= self.fx_active_states['boids_flocking_murmuration']
+        m_aizawa *= self.fx_active_states['aizawa_attractor_stream']
+        m_leapfrog *= self.fx_active_states['leapfrog_vortex_rings']
+        m_cavitation *= self.fx_active_states['acoustic_cavitation_bubbles']
+        m_shrapnel *= self.fx_active_states['ballistic_laser_shrapnel']
+        m_marangoni *= self.fx_active_states['marangoni_tears_flow']
+        m_chladnisand *= self.fx_active_states['chladni_sand_aggregation']
 
         # 8. 進入 NumPy 高性能流水線
         img_np = np.array(img.convert('RGB'))
@@ -2573,6 +2911,130 @@ class PostProcessor:
             dna = FXPolymorphicMutationEngine.generate_invocation_dna('magnetic_field_lines', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
             img_np = self.apply_magnetic_field_lines_custom(img_np, t, m_maglines, smoothed_sub_bass, smoothed_percussive, dna)
 
+        # ── 🌟 第 9 排 12 大對抗式會議決議物理光學與數碼拓撲解構特效執行 Pass 完整流水線 ──
+
+        # [Row 9.1]: 結構張量各向異性油畫流場 (Structure-Tensor Anisotropic Kuwahara Flow)
+        if fx_flags.get('anisotropic_kuwahara_flow', True) and m_anisokuwahara > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('anisotropic_kuwahara_flow', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_anisotropic_kuwahara_flow_custom(img_np, t, m_anisokuwahara, smoothed_ethereal, harmonic, dna)
+
+        # [Row 9.2]: 物理膠片紅光反暈與片門機械微晃 (Photochemical Film Halation & Gate Weave)
+        if fx_flags.get('photochemical_halation_weave', True) and m_halation > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('photochemical_halation_weave', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_photochemical_halation_weave_custom(img_np, t, m_halation, smoothed_sub_bass, chord_brightness, dna)
+
+        # [Row 9.3]: 奈米薄膜光學干涉虹彩 (Thin-Film Optical Interference Iridescence)
+        if fx_flags.get('thin_film_iridescence', True) and m_thinfilm > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('thin_film_iridescence', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_thin_film_iridescence_custom(img_np, t, m_thinfilm, smoothed_ethereal, spectral_centroid, dna)
+
+        # [Row 9.4]: 變形寬銀幕橢圓散景與橫向藍金光束 (Anamorphic Lens Streak & Oval Bokeh Flare)
+        if fx_flags.get('anamorphic_streak_flare', True) and m_anamorphic > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('anamorphic_streak_flare', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_anamorphic_streak_flare_custom(img_np, t, m_anamorphic, beat_energy, chord_brightness, dna)
+
+        # [Row 9.5]: 雙折射光彈性應力結晶偏振 (Photoelastic Birefringence Stress Pattern)
+        if fx_flags.get('birefringence_stress_glass', True) and m_birefringence > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('birefringence_stress_glass', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_birefringence_stress_glass_custom(img_np, t, m_birefringence, smoothed_sub_bass, stereo_width, dna)
+
+        # [Row 9.6]: 紋影光學氣流密度梯度折射 (Schlieren Optical Density Gradient Refraction)
+        if fx_flags.get('schlieren_thermal_refraction', True) and m_schlieren > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('schlieren_thermal_refraction', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_schlieren_thermal_refraction_custom(img_np, t, m_schlieren, smoothed_sub_bass, turbulence, dna)
+
+        # [Row 9.7]: 四叉樹自適應方差遞迴幾何分割 (Quadtree Variance-Driven Recursive Subdivision)
+        if fx_flags.get('quadtree_adaptive_subdivision', True) and m_quadtree > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('quadtree_adaptive_subdivision', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_quadtree_adaptive_subdivision_custom(img_np, t, m_quadtree, smoothed_percussive, smoothed_roughness, dna)
+
+        # [Row 9.8]: 跳躍洪水距離場與測地線拓撲等高環 (JFA Distance Field & Geodesic Topological Rings)
+        if fx_flags.get('jfa_geodesic_contour', True) and m_jfacontour > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('jfa_geodesic_contour', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_jfa_geodesic_contour_custom(img_np, t, m_jfacontour, smoothed_percussive, beat_energy, dna)
+
+        # [Row 9.9]: 野獸派有序抖動矩陣與雙色調位元降維 (Bayer Ordered Matrix & Brutalist Dithering)
+        if fx_flags.get('bayer_brutalist_dither', True) and m_bayerdither > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('bayer_brutalist_dither', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_bayer_brutalist_dither_custom(img_np, t, m_bayerdither, smoothed_roughness, beat_energy, dna)
+
+        # [Row 9.10]: 類比 NTSC YIQ 載波串擾與色度爬行故障 (NTSC YIQ Subcarrier Crosstalk & Dot Crawl)
+        if fx_flags.get('ntsc_yiq_chroma_crawl', True) and m_yiqcrawl > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('ntsc_yiq_chroma_crawl', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_ntsc_yiq_chroma_crawl_custom(img_np, t, m_yiqcrawl, spectral_centroid, smoothed_roughness, dna)
+
+        # [Row 9.11]: 稠密光流向量場幀間P幀塗抹崩潰 (Dense Optical-Flow Vector P-Frame Datamosh)
+        if fx_flags.get('optical_flow_codec_mosh', True) and m_optmosh > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('optical_flow_codec_mosh', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_optical_flow_codec_mosh_custom(img_np, t, m_optmosh, turbulence, smoothed_percussive, dna)
+
+        # [Row 9.12]: 多態循環元胞自動機與碎形晶格結晶 (Cyclic Cellular Automata & Excitable Media Crystallization)
+        if fx_flags.get('cyclic_cellular_automata', True) and m_cca > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('cyclic_cellular_automata', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_cyclic_cellular_automata_custom(img_np, t, m_cca, harmonic, smoothed_sub_bass, dna)
+
+        # ── 🌟 第 10 排 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效執行 Pass 完整流水線 ──
+
+        # [Row 10.1]: 多頭絨泡菌仿生趨化血管網路 (Physarum Polycephalum Slime Mold Network)
+        if fx_flags.get('physarum_slime_network', True) and m_physarum > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('physarum_slime_network', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_physarum_slime_network_custom(img_np, t, m_physarum, smoothed_ethereal, harmonic, dna)
+
+        # [Row 10.2]: 開爾文-亥姆霍茲雙層剪切渦旋捲浪 (Kelvin-Helmholtz Shear Billow Roll-up)
+        if fx_flags.get('kelvin_helmholtz_billows', True) and m_khbillows > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('kelvin_helmholtz_billows', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_kelvin_helmholtz_billows_custom(img_np, t, m_khbillows, smoothed_sub_bass, turbulence, dna)
+
+        # [Row 10.3]: 瑞利-泰勒浮力蘑菇羽流不穩定性 (Rayleigh-Taylor Buoyancy Mushroom Plumes)
+        if fx_flags.get('rayleigh_taylor_plumes', True) and m_rtplumes > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('rayleigh_taylor_plumes', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_rayleigh_taylor_plumes_custom(img_np, t, m_rtplumes, smoothed_sub_bass, beat_energy, dna)
+
+        # [Row 10.4]: 卡門渦街交錯雙排剝離尾流 (von Kármán Alternating Vortex Street)
+        if fx_flags.get('karman_vortex_street', True) and m_karman > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('karman_vortex_street', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_karman_vortex_street_custom(img_np, t, m_karman, smoothed_percussive, smoothed_roughness, dna)
+
+        # [Row 10.5]: 粒子萊尼亞連續核自組織人工生命群落 (Particle Lenia Continuous Artificial Life)
+        if fx_flags.get('particle_lenia_life', True) and m_lenia > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('particle_lenia_life', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_particle_lenia_life_custom(img_np, t, m_lenia, harmonic, smoothed_ethereal, dna)
+
+        # [Row 10.6]: 掠食者-獵物三維群聚椋鳥流體風暴 (Predator-Prey Boids Murmuration Swarm)
+        if fx_flags.get('boids_flocking_murmuration', True) and m_boids > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('boids_flocking_murmuration', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_boids_flocking_murmuration_custom(img_np, t, m_boids, stereo_width, smoothed_percussive, dna)
+
+        # [Row 10.7]: 多重奇異吸引子相空間粒子流帶 (Aizawa-Thomas Strange Attractor Particle Stream)
+        if fx_flags.get('aizawa_attractor_stream', True) and m_aizawa > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('aizawa_attractor_stream', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_aizawa_attractor_stream_custom(img_np, t, m_aizawa, stereo_width, harmonic, dna)
+
+        # [Row 10.8]: 雙渦環追越互穿與煙圈重聯對撞 (Leapfrogging Vortex Ring Reconnection)
+        if fx_flags.get('leapfrog_vortex_rings', True) and m_leapfrog > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('leapfrog_vortex_rings', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_leapfrog_vortex_rings_custom(img_np, t, m_leapfrog, smoothed_sub_bass, beat_energy, dna)
+
+        # [Row 10.9]: 聲致空化微氣泡崩塌與聲致發光激波 (Acoustic Cavitation Micro-Bubble Implosion)
+        if fx_flags.get('acoustic_cavitation_bubbles', True) and m_cavitation > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('acoustic_cavitation_bubbles', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_acoustic_cavitation_bubbles_custom(img_np, t, m_cavitation, smoothed_sub_bass, smoothed_percussive, dna)
+
+        # [Row 10.10]: 超高速硬核彈道幾何碎裂與雷射曳光破片 (Ballistic Geometric Shrapnel & Laser Tracer)
+        if fx_flags.get('ballistic_laser_shrapnel', True) and m_shrapnel > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('ballistic_laser_shrapnel', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_ballistic_laser_shrapnel_custom(img_np, t, m_shrapnel, smoothed_percussive, beat_energy, dna)
+
+        # [Row 10.11]: 馬蘭戈尼表面張力梯度酒淚液膜對流 (Marangoni Surface-Tension Tears Convection)
+        if fx_flags.get('marangoni_tears_flow', True) and m_marangoni > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('marangoni_tears_flow', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_marangoni_tears_flow_custom(img_np, t, m_marangoni, smoothed_ethereal, chord_brightness, dna)
+
+        # [Row 10.12]: 克拉尼共振板沙粒節線量子吸附聚落 (Chladni Nodal Sand-Particle Aggregation)
+        if fx_flags.get('chladni_sand_aggregation', True) and m_chladnisand > 0.01:
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna('chladni_sand_aggregation', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
+            img_np = self.apply_chladni_sand_aggregation_custom(img_np, t, m_chladnisand, smoothed_percussive, harmonic, dna)
+
         # 9. 色彩增強、調色與銳化 (Ambient 曲風專用感知色度抑制與電影級大氣色彩修整)
         is_ambient_genre = (
             getattr(self, 'is_ambient_genre', False)
@@ -2595,16 +3057,7 @@ class PostProcessor:
                 ambient_chroma = max(0.045, min(0.080, ambient_chroma))
                 target_hue = audio_feats.get('base_hue') if isinstance(audio_feats, dict) else None
 
-            # 套用 OKLab 感知色度抑制器 (消除任何寫死鮮豔原色/螢光刺眼色)
-            img_np = apply_ambient_perceptual_chroma_limiter(
-                img_np,
-                chroma_limit=ambient_chroma,
-                target_hue_deg=target_hue,
-                hue_blend=0.12 if target_hue is not None else 0.0,
-                highlight_rolloff=0.86,
-                warmth_offset=(smoothed_sub_bass - 0.5) * 0.05
-            )
-            # 輕微大氣對比修整，不膨脹飽和度
+            # 輕微大氣對比修整，不膨脹飽和度（OKLab 感知色度抑制器統一於曝光補償後 L3153 單次執行）
             img_np = self.apply_color_enhancement(img_np, contrast=1.03, saturation=0.82, exposure=1.0)
         elif fx_flags.get('color_boost', True):
             exposure = 1.05 + 0.1 * beat_energy if is_beat else 1.0
@@ -2674,10 +3127,64 @@ class PostProcessor:
         if self.photosensitive_safe and self.safety_limiter is not None:
             img_np = self.safety_limiter.process(img_np)
 
+        # SOTA STBN 時空藍雜訊抖動防斷層 (8-bit 輸出前最終防 Banding 保護，附可選 AgX/PBR Neutral 色調映射)
+        try:
+            from color_pipeline_sota import (
+                SpatiotemporalBlueNoiseDitherer,
+                apply_hdr_to_srgb8_pipeline,
+                srgb_to_linear,
+            )
+            if not hasattr(self, '_stbn_ditherer') or self._stbn_ditherer is None:
+                self._stbn_ditherer = SpatiotemporalBlueNoiseDitherer(tile_size=64, seed=2026)
+                self._stbn_frame_idx = 0
+            self._stbn_frame_idx += 1
+            tm_mode = getattr(self, 'sota_tonemap_mode', 'none')
+            if img_np is not None and img_np.ndim == 3 and img_np.shape[2] >= 3:
+                rgb_f = img_np[:, :, :3].astype(np.float32) / 255.0
+                if tm_mode in ('agx', 'agx_punchy', 'khronos_pbr_neutral', 'aces_hill', 'aces_narkowicz'):
+                    rgb8 = apply_hdr_to_srgb8_pipeline(
+                        srgb_to_linear(rgb_f),
+                        frame_idx=self._stbn_frame_idx,
+                        tonemap=tm_mode,
+                        enable_stbn=True,
+                        dither_strength=0.65,
+                        ditherer=self._stbn_ditherer,
+                    )
+                else:
+                    rgb8 = self._stbn_ditherer.quantize_srgb_to_uint8(
+                        rgb_f,
+                        frame_idx=self._stbn_frame_idx,
+                        dither_strength=0.65,
+                    )
+                img_np[:, :, :3] = rgb8
+        except Exception:
+            pass
+
         if is_scaled and cv2 is not None:
             img_np = cv2.resize(img_np, original_size, interpolation=cv2.INTER_LANCZOS4)
 
         return Image.fromarray(img_np)
+
+    def get_emergent_physics_engines(self) -> Dict[str, Any]:
+        """延遲載入並快取 emergent_physics_engine 實例供自訂 FX 與 4K 渲染節點即時調用"""
+        if not hasattr(self, '_emergent_engines') or self._emergent_engines is None:
+            try:
+                from emergent_physics_engine import (
+                    CurlNoiseFluidField,
+                    GrayScottReactionDiffusion,
+                    AudioBifurcationAttractor,
+                    ParticleLifeSwarmalator,
+                )
+                self._emergent_engines = {
+                    'curl_noise': CurlNoiseFluidField(freq=1.2),
+                    'gray_scott': GrayScottReactionDiffusion(height=128, width=128),
+                    'attractor': AudioBifurcationAttractor(model='aizawa', num_particles=4096),
+                    'swarmalator': ParticleLifeSwarmalator(num_particles=192, num_species=4),
+                }
+            except Exception as _ee:
+                logger.debug(f"Emergent physics engine init skipped: {_ee}")
+                self._emergent_engines = {}
+        return self._emergent_engines
 
 
     def apply_barrel_distortion(self, img_np, k1, k2):
@@ -2701,45 +3208,6 @@ class PostProcessor:
             h, w = img_np.shape[:2]
             flags = cv2.WARP_FILL_OUTLIERS + (cv2.WARP_POLAR_LOG if log_polar else cv2.WARP_POLAR_LINEAR)
             return cv2.warpPolar(img_np, (w, h), (w/2.0, h/2.0), min(w, h)/2.0, flags)
-        except Exception: return img_np
-
-    def apply_domain_warping(self, img_np, t, intensity, anticipation=0.0):
-        """域畸變（正弦波疊加場） — 接收並返回 ndarray，結合 time_vessel 歷史特徵調製"""
-        if cv2 is None: return img_np
-        try:
-            h, w = img_np.shape[:2]
-            x, y, _, _ = self.get_coordinate_grid(h, w)
-            
-            # 從 time_vessel 映射歷史聲學特徵波浪
-            # row_indices 對應 0~59 歷史索引
-            row_indices = (np.arange(h) / max(1, h - 1) * (self.time_vessel_size - 1)).astype(np.int32)
-            
-            # 取 sub-bass 與 percussive 的時域歷史，廣播至 (h, 1)
-            history_bass = self.time_vessel[row_indices, 0].reshape(h, 1)
-            history_percussive = self.time_vessel[row_indices, 1].reshape(h, 1)
-            
-            # 基於歷史特徵的列波動調製因子
-            ripple_freq = 0.006 + 0.01 * history_bass
-            ripple_amp = 45.0 * intensity * (1.0 + 1.5 * history_percussive)
-            
-            # 【變種核心】：正拍預期負反饋調製
-            if anticipation > 0.01:
-                # 頻率乘以負數/反向收縮，強度加大
-                freq_mult = 1.0 - 2.5 * anticipation
-                cx, cy = w / 2.0, h / 2.0
-                dx = np.sin((x - cx) * ripple_freq * freq_mult + t * 2.5) * np.cos((y - cy) * 0.01 - t * 1.5) * ripple_amp
-                dy = np.cos((x - cx) * 0.01 - t * 2.0) * np.sin((y - cy) * ripple_freq * freq_mult + t * 2.2) * ripple_amp
-            else:
-                # FIX 1: 優化原位 NumPy 廣播運算，直接在 uint8 網格疊加，消除常駐型態轉換
-                dx = np.sin(x * ripple_freq + t * 2.5) * np.cos(y * 0.01 - t * 1.5) * ripple_amp
-                dy = np.cos(x * 0.01 - t * 2.0) * np.sin(y * ripple_freq + t * 2.2) * ripple_amp
-            
-            map_x = (x + dx).astype(np.float32)
-            map_y = (y + dy).astype(np.float32)
-            if map_x.shape != img_np.shape[:2]:
-                self._grid_cache = None
-                return img_np
-            return cv2.remap(img_np, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
         except Exception: return img_np
 
     # ════════════════════════════════════════════════════════════════
@@ -2773,23 +3241,6 @@ class PostProcessor:
             return img_np
         except Exception:
             return img_np
-
-    def apply_radial_chromatic_aberration(self, img, intensity):
-        """原版 PIL 色散（保留向後相容）"""
-        w, h = img.size
-        bands = img.split()
-        if len(bands) < 3: return img
-        r, g, b = bands[0], bands[1], bands[2]
-        a = bands[3] if len(bands) == 4 else None
-
-        rw, rh = max(1, int(w * (1.0 + 0.015 * intensity))), max(1, int(h * (1.0 + 0.015 * intensity)))
-        bw, bh = max(1, int(w * (1.0 - 0.015 * intensity))), max(1, int(h * (1.0 - 0.015 * intensity)))
-
-        r_f = r.resize((rw, rh), Image.Resampling.BILINEAR).crop(((rw - w)//2, (rh - h)//2, (rw - w)//2 + w, (rh - h)//2 + h))
-        b_f = Image.new("L", (w, h), 0)
-        b_f.paste(b.resize((bw, bh), Image.Resampling.BILINEAR), ((w - bw)//2, (h - bh)//2))
-
-        return Image.merge('RGBA', (r_f, g, b_f, a)) if a else Image.merge('RGB', (r_f, g, b_f))
 
     def apply_color_cycling(self, img_np, t, intensity, chord_name='N.C.'):
         if intensity < 0.01 or cv2 is None: return img_np
@@ -2881,34 +3332,6 @@ class PostProcessor:
     # 訊號退化特效
     # ════════════════════════════════════════════════════════════════
 
-    def apply_halftone(self, img_np, intensity):
-        if intensity < 0.01 or cv2 is None: return img_np
-        try:
-            h, w = img_np.shape[:2]
-            base_grid = max(16, w // 100)
-            grid_size = int(base_grid + (base_grid * 0.5) * (1.0 - intensity))
-            if grid_size < 1: grid_size = 1
-            gw, gh = w // grid_size, h // grid_size
-            if gw < 4 or gh < 4: return img_np
-
-            gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
-            small_arr = cv2.resize(gray, (gw, gh), interpolation=cv2.INTER_LINEAR)
-            canvas = np.ones((h, w, 3), dtype=np.uint8) * 255
-
-            half_grid = grid_size / 2.0
-            for cy in range(gh):
-                for cx in range(gw):
-                    brightness = 1.0 - (small_arr[cy, cx] / 255.0)
-                    if brightness < 0.08: continue
-                    r = int(half_grid * brightness)
-                    if r < 1: continue
-                    px = int(cx * grid_size + half_grid)
-                    py = int(cy * grid_size + half_grid)
-                    cv2.circle(canvas, (px, py), r, (24, 24, 28), -1, lineType=cv2.LINE_AA)
-
-            return cv2.addWeighted(img_np, 1.0 - intensity, canvas, intensity, 0)
-        except Exception: return img_np
-
     def apply_crt_simulation(self, img_np, t, intensity):
         """CRT 模擬優化：利用靜態分配的隨機噪點與原位廣播運算 — 接收並返回 ndarray"""
         try:
@@ -2958,6 +3381,9 @@ class PostProcessor:
             else:
                 threshold_map = np.ones((h, w), dtype=np.uint8) * int(255 - 130 * intensity)
 
+            if HAS_NUMBA:
+                return _numba_pixel_sort_kernel(img_np.copy(), gray, threshold_map)
+
             for y in range(0, h, 2):
                 mask = gray[y, :] > threshold_map[y, :]
                 if not np.any(mask): continue
@@ -2972,24 +3398,6 @@ class PostProcessor:
             return img_np
         except Exception: return img_np
 
-    def apply_digital_blocks(self, img, intensity):
-        try:
-            if img.mode != "RGBA": img = img.convert("RGBA")
-            w, h = img.size
-            draw = ImageDraw.Draw(img)
-            palette = getattr(self, 'mosh_palette', [])
-            for _ in range(int(2 + 7 * intensity)):
-                bx, by = random.randint(0, w - 80), random.randint(0, h - 50)
-                bw, bh = random.randint(15, int(110 * intensity + 15)), random.randint(8, int(50 * intensity + 8))
-                if palette:
-                    r, g, b = random.choice(palette)
-                    fill_color = (r, g, b, 110)
-                else:
-                    fill_color = random.choice([(255,0,128,110),(0,255,255,110),(255,255,0,110),(0,255,0,80),(0,0,255,80)])
-                draw.rectangle([bx, by, bx + bw, by + bh], fill=fill_color)
-            return img
-        except Exception: return img
-
     def apply_kaleidoscope(self, img_np, segments, rotation_offset=0.0, cx_offset=0.0):
         """萬花筒 — 接收並返回 ndarray"""
         if cv2 is None: return img_np
@@ -2999,7 +3407,7 @@ class PostProcessor:
             
             cache_key = (w, h, cx_offset)
             if not hasattr(self, "_k_cache") or self._k_cache is None or self._k_cache[0] != cache_key:
-                y, x = np.mgrid[0:h, 0:w]
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 self._k_cache = (cache_key, np.sqrt((x - cx)**2 + (y - cy)**2), np.arctan2(y - cy, x - cx))
                 
             _, r, theta = self._k_cache
@@ -3037,8 +3445,8 @@ class PostProcessor:
 
             # 快取座標網格
             if self._mosh_vector is None or self._mosh_vector[0].shape != (h, w):
-                y, x = np.mgrid[0:h, 0:w]
-                self._mosh_vector = (x.astype(np.float32), y.astype(np.float32))
+                x_g, y_g, _, _ = self.get_coordinate_grid(h, w)
+                self._mosh_vector = (x_g, y_g)
 
             x, y = self._mosh_vector
 
@@ -3057,53 +3465,6 @@ class PostProcessor:
             mosh_np = cv2.remap(img_np, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REFLECT)
             img_np[edge_mask] = mosh_np[edge_mask]
             return img_np
-        except Exception:
-            return img_np
-
-    def apply_texture_sedimentation(self, img_np, t, sub_bass, ethereal, intensity, chord_tension=0.0):
-        """質地時間流沙沉澱：提取畫面高光與邊緣顆粒，模擬化學底片沉澱的物理動態 (包含時空互斥流沙變種)"""
-        if cv2 is None or intensity < 0.02:
-            return img_np
-        try:
-            h, w, c = img_np.shape
-
-            # 初始化或重新配置沉澱緩衝區
-            if self._sediment_buffer is None or self._sediment_buffer.shape != (h, w, c):
-                self._sediment_buffer = np.zeros((h, w, c), dtype=np.float32)
-
-            # 1. 提取當前影格的高光與邊緣顆粒
-            gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
-            _, thresh = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY)
-            edges = cv2.Canny(gray, 50, 150)
-            particles_mask = (thresh > 0) | (edges > 0)
-
-            # 2. 將新顆粒沉澱注入緩衝畫布（加權累積）
-            self._sediment_buffer[particles_mask] += img_np[particles_mask].astype(np.float32) * 0.4
-
-            # 3. 模擬重力下沉與 Sub-Bass 揚塵動力學
-            gravity = 2.0 * (1.0 - sub_bass)
-            bass_lift = int(20.0 * sub_bass * intensity)
-
-            # 利用仿射平移矩陣模擬流沙的物理動態（微量橫向抖動 + 縱向重力/揚起）
-            tx = random.uniform(-2.0, 2.0) * intensity
-            ty = gravity - bass_lift
-            M = np.float32([[1, 0, tx], [0, 1, ty]])
-            self._sediment_buffer = cv2.warpAffine(
-                self._sediment_buffer, M, (w, h),
-                borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
-            )
-
-            # 4. 隨時間消融（Ethereal 空靈度越高，沙塵消融越快）
-            decay = 0.92 - (0.05 * ethereal)
-            self._sediment_buffer *= max(0.8, min(0.98, decay))
-
-            # 5. 與原圖混合：如果和弦張力高，沉澱層與原圖產生 absdiff 互斥，翻轉出緊繃色彩
-            sediment_uint8 = np.clip(self._sediment_buffer * intensity, 0, 255).astype(np.uint8)
-            if chord_tension > 0.3:
-                excluded_sediment = cv2.absdiff(img_np, sediment_uint8)
-                return cv2.addWeighted(img_np, 1.0 - (0.4 * chord_tension), excluded_sediment, 0.4 * chord_tension, 0)
-
-            return cv2.addWeighted(img_np, 1.0, sediment_uint8, 0.7, 0)
         except Exception:
             return img_np
 
@@ -3288,7 +3649,7 @@ class PostProcessor:
             # 建立快取暈影矩陣
             if not hasattr(self, '_vignette_mask') or self._vignette_mask.shape[:2] != (h, w):
                 # 建立中心徑向漸層
-                y, x = np.mgrid[0:h, 0:w]
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 cx, cy = w / 2.0, h / 2.0
                 dist = np.sqrt((x - cx)**2 + (y - cy)**2)
                 max_dist = np.sqrt(cx**2 + cy**2)
@@ -3414,12 +3775,12 @@ class PostProcessor:
             elif variant == 1:
                 return self.apply_polar_mapping(img_np, log_polar=True)
             elif variant == 2:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 dx = np.sin(y * 0.02 + t * 5.0) * (15.0 * intensity)
                 dy = np.cos(x * 0.02 + t * 5.0) * (15.0 * intensity)
                 return cv2.remap(img_np, (x + dx).astype(np.float32), (y + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             elif variant == 3:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 cx, cy = w/2.0, h/2.0
                 r = np.sqrt((x-cx)**2 + (y-cy)**2)
                 theta = np.arctan2(y-cy, x-cx)
@@ -3428,7 +3789,7 @@ class PostProcessor:
                 map_y = (cy + r * np.sin(theta)).astype(np.float32)
                 return cv2.remap(img_np, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             else:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 cx, cy = w/2.0, h/2.0
                 rx, ry = x - cx, y - cy
                 r = np.sqrt(rx**2 + ry**2)
@@ -3446,22 +3807,22 @@ class PostProcessor:
             img_np = self.fluid_simulator.update_and_apply(img_np, t, is_beat, beat_energy)
             
             if variant == 0:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 dx = np.sin(x * 0.006 + t * 2.5) * np.cos(y * 0.01 - t * 1.5) * (45.0 * intensity * (sub_bass + 0.1))
                 dy = np.cos(x * 0.01 - t * 2.0) * np.sin(y * 0.006 + t * 2.2) * (45.0 * intensity * (sub_bass + 0.1))
                 return cv2.remap(img_np, (x + dx).astype(np.float32), (y + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             elif variant == 1:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 noise_x = (np.sin(x * 0.01 + t) + 0.5 * np.sin(x * 0.02 - t * 1.3) + 0.25 * np.sin(y * 0.04)) * (30.0 * intensity)
                 noise_y = (np.cos(y * 0.01 - t) + 0.5 * np.cos(y * 0.02 + t * 1.2) + 0.25 * np.cos(x * 0.04)) * (30.0 * intensity)
                 return cv2.remap(img_np, (x + noise_x).astype(np.float32), (y + noise_y).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             elif variant == 2:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 dy = np.sin(x * 0.005 + t * 4.0) * (25.0 * intensity) - t * 15.0
                 dy = np.mod(dy, h)
                 return cv2.remap(img_np, x.astype(np.float32), dy.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             elif variant == 3:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 grid = 80.0
                 cell_x = (x // grid) * grid + grid/2.0
                 cell_y = (y // grid) * grid + grid/2.0
@@ -3469,7 +3830,7 @@ class PostProcessor:
                 dy = (y - cell_y) * (0.25 * intensity)
                 return cv2.remap(img_np, (x - dx).astype(np.float32), (y - dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             else:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 dx = np.sin(np.sin(x * 0.008) * 4.0 + t) * (35.0 * intensity)
                 dy = np.cos(np.cos(y * 0.008) * 4.0 - t) * (35.0 * intensity)
                 return cv2.remap(img_np, (x + dx).astype(np.float32), (y + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
@@ -3519,9 +3880,7 @@ class PostProcessor:
                 if roughness * (0.3 + roughness * 1.2) > 0.3:
                     img_np = self.apply_radial_chromatic_aberration_numpy(img_np, 1.2 * roughness * (0.3 + roughness * 1.2) * intensity)
                 if ethereal > 0.4:
-                    img_pil = Image.fromarray(img_np)
-                    img_pil = self.apply_color_cycling(img_pil, t, 0.45 * ethereal * intensity, chord_name=chord_name)
-                    img_np = np.array(img_pil)
+                    img_np = self.apply_color_cycling(img_np, t, 0.45 * ethereal * intensity, chord_name=chord_name)
                 return img_np
             elif variant == 1:
                 shift = int(15.0 * intensity)
@@ -3554,12 +3913,11 @@ class PostProcessor:
         if intensity < 0.01: return img_np
         try:
             h, w = img_np.shape[:2]
-            img_pil = Image.fromarray(img_np)
             if variant == 0:
-                img_pil = self.apply_bloom(img_pil, intensity * (sub_bass * 0.7 + 0.3))
+                res = self.apply_bloom(img_np, intensity * (sub_bass * 0.7 + 0.3))
                 if percussive > 0.5:
-                    img_pil = self.apply_god_rays(img_pil, 0.8 * intensity * percussive)
-                return np.array(img_pil.convert('RGB'))
+                    res = self.apply_god_rays(res, 0.8 * intensity * percussive)
+                return res
             elif variant == 1:
                 gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
                 _, thresh = cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY)
@@ -3594,14 +3952,15 @@ class PostProcessor:
                         cv2.line(star_canvas, (cx, cy - star_len), (cx, cy + star_len), (255, 255, 255), 2)
                 return cv2.add(img_np, star_canvas)
             else:
-                mask = np.zeros((h, w), dtype=np.uint8)
-                cv2.circle(mask, (w//2, h//2), int(min(w, h) * 0.3 * (1.0 + intensity)), 255, -1)
-                mask_inv = cv2.bitwise_not(mask)
-                shadow = np.zeros_like(img_np)
-                shadow_intensity = int(120 * intensity)
-                shadow[:, :, :] = shadow_intensity
-                shadow_applied = cv2.bitwise_and(shadow, shadow, mask=mask_inv)
-                return cv2.subtract(img_np, shadow_applied)
+                # C^∞ 連續高斯光暈暗角，徹底消除二值化 cv2.circle 造成的圓形鋸齒邊界
+                yy = np.linspace(-1.0, 1.0, min(270, max(64, h // 4)), dtype=np.float32)[:, None]
+                xx = np.linspace(-1.0, 1.0, min(480, max(96, w // 4)), dtype=np.float32)[None, :]
+                r2 = xx * xx + yy * yy
+                sigma2 = max(0.18, 0.36 * (1.0 + 0.65 * intensity))
+                radial_glow = np.exp(-r2 / sigma2).astype(np.float32)
+                radial_full = cv2.resize(radial_glow, (w, h), interpolation=cv2.INTER_CUBIC)[:, :, None]
+                vignette_mult = (1.0 - 0.32 * intensity) + (0.38 * intensity) * radial_full
+                return np.clip(img_np.astype(np.float32) * vignette_mult, 0, 255).astype(np.uint8)
         except Exception: return img_np
 
     # 6. 訊號退化 (retro_degradation) 5變種
@@ -3710,7 +4069,7 @@ class PostProcessor:
                 # Glass refraction distortion underneath the grid lines:
                 gray_grid = cv2.cvtColor(cropped_grid, cv2.COLOR_RGB2GRAY)
                 dx, dy = cv2.spatialGradient(gray_grid)
-                y_map, x_map = np.mgrid[0:h, 0:w].astype(np.float32)
+                x_map, y_map, _, _ = self.get_coordinate_grid(h, w)
                 warp_intensity = 15.0 * intensity * (0.5 + 0.5 * sub_bass)
                 map_x = np.clip(x_map + dx * 0.1 * warp_intensity, 0, w - 1)
                 map_y = np.clip(y_map + dy * 0.1 * warp_intensity, 0, h - 1)
@@ -4073,7 +4432,7 @@ class PostProcessor:
                 if len(self.time_displacement_buffer.buffer) < 6: return img_np
                 buf = self.time_displacement_buffer.buffer
                 out = img_np.copy()
-                y, x = np.mgrid[0:h, 0:w]
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 cx, cy = w/2.0, h/2.0
                 dist = np.sqrt((x-cx)**2 + (y-cy)**2)
                 max_d = min(w, h) / 2.0
@@ -4154,7 +4513,7 @@ class PostProcessor:
             elif variant == 2:
                 out = img_np.copy()
                 shift_noise = np.random.randint(-int(10 * intensity + 1), int(10 * intensity + 2), (h, w), dtype=np.int16)
-                y, x = np.mgrid[0:h, 0:w]
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 map_x_r = np.clip(x + shift_noise, 0, w - 1).astype(np.float32)
                 map_x_b = np.clip(x - shift_noise, 0, w - 1).astype(np.float32)
                 out[:, :, 0] = cv2.remap(img_np[:, :, 0], map_x_r, y.astype(np.float32), cv2.INTER_LINEAR)
@@ -4183,7 +4542,7 @@ class PostProcessor:
         try:
             h, w = img_np.shape[:2]
             if not hasattr(self, '_vignette_mask') or self._vignette_mask.shape[:2] != (h, w):
-                y, x = np.mgrid[0:h, 0:w]
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 cx, cy = w / 2.0, h / 2.0
                 dist = np.sqrt((x - cx)**2 + (y - cy)**2)
                 max_dist = np.sqrt(cx**2 + cy**2)
@@ -4206,7 +4565,7 @@ class PostProcessor:
                 return img_np
             elif variant == 3:
                 if anticipation > 0.01:
-                    y, x = np.mgrid[0:h, 0:w]
+                    x, y, _, _ = self.get_coordinate_grid(h, w)
                     cx, cy = w/2.0, h/2.0
                     dist = np.sqrt((x-cx)**2 + (y-cy)**2)
                     wave_r = (anticipation * min(w, h)) * 0.6
@@ -4241,7 +4600,7 @@ class PostProcessor:
                 else:
                     out = self.apply_tension_exclusion(img_np, tension, hue, intensity)
             elif variant == 1:
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 dx = np.sin(y * 0.03 + hue) * (30.0 * tension * intensity)
                 dy = np.cos(x * 0.03 - hue) * (30.0 * tension * intensity)
                 out = cv2.remap(img_np, (x + dx).astype(np.float32), (y + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
@@ -4508,7 +4867,7 @@ class PostProcessor:
             elif variant == 1:
                 gray_pattern = cv2.cvtColor(res_proc, cv2.COLOR_RGB2GRAY)
                 dx, dy = cv2.spatialGradient(gray_pattern)
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 map_x = np.clip(x + dx * 0.2 * intensity * beat_energy, 0, w - 1).astype(np.float32)
                 map_y = np.clip(y + dy * 0.2 * intensity * beat_energy, 0, h - 1).astype(np.float32)
                 out = cv2.remap(img_np, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
@@ -4579,7 +4938,7 @@ class PostProcessor:
                 
             else:
                 # 動態熱浪消融
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 t_val = self.last_t
                 noise_x = np.sin(y * 0.05 + 1.2 * sub_bass + t_val) * 8.0 * intensity
                 noise_y = np.cos(x * 0.05 + sub_bass + t_val) * 8.0 * intensity
@@ -4775,7 +5134,7 @@ class PostProcessor:
                 
                 restored = cv2.resize(gb_img, (w, h), interpolation=cv2.INTER_NEAREST)
                 if factor > 6:
-                    y_grid, x_grid = np.mgrid[0:h, 0:w]
+                    x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
                     mask = (y_grid % factor == 0) | (x_grid % factor == 0)
                     restored[mask] = (restored[mask].astype(np.uint16) * 7 // 10).astype(np.uint8)
                     
@@ -4833,7 +5192,7 @@ class PostProcessor:
                 restored = cv2.resize(green_phosphor, (w, h), interpolation=cv2.INTER_NEAREST)
                 
                 # 疊加橫向掃描線
-                y_grid, x_grid = np.mgrid[0:h, 0:w]
+                x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
                 mask = y_grid % factor == 0
                 restored[mask] = 0
                 return cv2.addWeighted(img_np, 1.0 - intensity, restored, intensity, 0)
@@ -4992,7 +5351,7 @@ class PostProcessor:
                 
             else:
                 # 光譜垂直融化
-                y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+                x, y, _, _ = self.get_coordinate_grid(h, w)
                 if not hasattr(self, '_melt_offsets') or self._melt_offsets is None or self._melt_offsets.shape[0] != w:
                     self._melt_offsets = np.random.uniform(0.1, 1.0, (w,)).astype(np.float32)
                 
@@ -5184,9 +5543,9 @@ class PostProcessor:
                     
                     # Add warm paper margin
                     border = max(2, int(w * 0.006))
-                    cv2.copyMakeBorder(patch, border, border, border, border, cv2.BORDER_CONSTANT, value=(245, 243, 235))
+                    patch = cv2.copyMakeBorder(patch, border, border, border, border, cv2.BORDER_CONSTANT, value=(245, 243, 235))
                     
-                    bpw, bph = pw + 2*border, ph + 2*border
+                    bpw, bph = patch.shape[1], patch.shape[0]
                     ex = min(w, dst_x + bpw)
                     ey = min(h, dst_y + bph)
                     
@@ -5223,9 +5582,9 @@ class PostProcessor:
                     strip = past_img[src_y:src_y+strip_h, :, :].copy()
                     
                     border = max(1, int(h * 0.005))
-                    cv2.copyMakeBorder(strip, border, border, 0, 0, cv2.BORDER_CONSTANT, value=(245, 245, 240))
+                    strip = cv2.copyMakeBorder(strip, border, border, 0, 0, cv2.BORDER_CONSTANT, value=(245, 245, 240))
                     
-                    ey = min(h, dst_y + strip_h + 2*border)
+                    ey = min(h, dst_y + strip.shape[0])
                     strip_resized = cv2.resize(strip, (w, ey - dst_y))
                     out[dst_y:ey, :, :] = strip_resized
                     
@@ -5279,7 +5638,7 @@ class PostProcessor:
             _, high_mask = cv2.threshold(gray, 185, 255, cv2.THRESH_BINARY)
             
             # 邊緣燒灼擴散圖騰
-            y_indices, x_indices = np.mgrid[0:h, 0:w]
+            x_indices, y_indices, _, _ = self.get_coordinate_grid(h, w)
             dist_edge = np.minimum(np.minimum(x_indices, w - 1 - x_indices),
                                    np.minimum(y_indices, h - 1 - y_indices)).astype(np.float32)
             edge_norm = 1.0 - np.clip(dist_edge / (min(w, h) * 0.35 * (1.0 + sub_bass)), 0.0, 1.0)
@@ -5490,11 +5849,17 @@ class PostProcessor:
                 out = cv2.cvtColor(out, cv2.COLOR_GRAY2RGB)
 
             if variant == 0:
-                # 珊瑚有機增殖 (Organic Cellular Growth) - 使用曲目專屬色票
+                # 珊瑚有機增殖 (Organic Cellular Growth) - 使用 C^∞ 平滑 Sigmoid 羽化遮罩消除二值化鋸齒
                 color_layer = np.zeros_like(out)
                 color_layer[:, :] = np.clip(c1, 0, 255).astype(np.uint8)
                 blend = cv2.addWeighted(out, 1.0, color_layer, 0.35 * intensity, 0)
-                out = np.where(turing_mask[:, :, None] > 0.45, blend, out)
+                smooth_alpha = np.clip((turing_mask - 0.30) / 0.30, 0.0, 1.0).astype(np.float32)
+                smooth_alpha = smooth_alpha * smooth_alpha * (3.0 - 2.0 * smooth_alpha)
+                out = np.clip(
+                    out.astype(np.float32) * (1.0 - smooth_alpha[:, :, None])
+                    + blend.astype(np.float32) * smooth_alpha[:, :, None],
+                    0, 255
+                ).astype(np.uint8)
                 
             elif variant == 1:
                 # 調和微光斑紋 (Harmonic Luminous Veins) - 徹底杜絕死黑 cv2.subtract！
@@ -5544,8 +5909,8 @@ class PostProcessor:
             h, w = img_np.shape[:2]
             gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
             
-            # 以網格採樣建立稀疏點雲
-            step = 12
+            # 以高密度網格採樣建立 1:1 針尖立體點雲 (步長 12 -> 4，點雲密度提升 9 倍，解除高斯糊化)
+            step = 4
             y, x = np.mgrid[0:h:step, 0:w:step]
             depth_sampled = gray[0:h:step, 0:w:step].astype(np.float32)
             
@@ -5588,8 +5953,10 @@ class PostProcessor:
                 p_colors = np.clip(orig_colors * 1.35, 0, 255).astype(np.uint8)
                 canvas[pts_y, pts_x] = p_colors
 
-            canvas = cv2.GaussianBlur(canvas, (3, 3), 0)
-            res = cv2.addWeighted(out, 1.0 - intensity * 0.7, canvas, intensity * 0.8, 0)
+            # 保留 1:1 針尖點雲核心，僅疊加一層微光暈而非將點雲本體模糊化
+            glow = cv2.GaussianBlur(canvas, (3, 3), 0.8)
+            crisp_cloud = cv2.addWeighted(canvas, 0.85, glow, 0.45, 0)
+            res = cv2.addWeighted(out, 1.0 - intensity * 0.65, crisp_cloud, intensity * 0.85, 0)
             if alpha_channel is not None and res is not None and res.ndim == 3 and res.shape[2] == 3:
                 res = cv2.merge([res, alpha_channel])
             return res
@@ -5635,7 +6002,7 @@ class PostProcessor:
             grad_x = cv2.Sobel(gray_scope, cv2.CV_32F, 1, 0, ksize=3)
             grad_y = cv2.Sobel(gray_scope, cv2.CV_32F, 0, 1, ksize=3)
             
-            grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
+            grid_x, grid_y, _, _ = self.get_coordinate_grid(h, w)
             map_x = np.clip(grid_x + grad_x * 0.05 * intensity, 0, w - 1).astype(np.float32)
             map_y = np.clip(grid_y + grad_y * 0.05 * intensity, 0, h - 1).astype(np.float32)
             
@@ -5688,7 +6055,7 @@ class PostProcessor:
             blurred = cv2.GaussianBlur(img_np, (ksize, ksize), 0)
             
             # 呼吸暗角 Vignette Mask
-            y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+            x, y, _, _ = self.get_coordinate_grid(h, w)
             cx, cy = w / 2.0, h / 2.0
             dist = np.sqrt((x - cx)**2 + (y - cy)**2) / np.sqrt(cx**2 + cy**2)
             vignette = np.clip(1.0 - dist * eff * 1.2, 0.0, 1.0)[:, :, None]
@@ -6985,15 +7352,18 @@ class PostProcessor:
             map_x = np.clip(x_grid + jx_full, 0, w - 1).astype(np.float32)
             map_y = np.clip(y_grid + jy_full, 0, h - 1).astype(np.float32)
 
-            meshed = cv2.remap(img_np, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REFLECT)
-            # 增強晶格幾何線條邊界
+            meshed = cv2.remap(img_np, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+            # 增強晶格幾何線條邊界（高斯柔化反鋸齒）
             edge_gray = cv2.cvtColor(meshed, cv2.COLOR_RGB2GRAY)
             edges = cv2.Canny(edge_gray, 40, 120)
-            edge_mask = (edges > 0)[:, :, None]
+            edge_soft = cv2.GaussianBlur(edges, (3, 3), 0.8).astype(np.float32)[:, :, None] / 255.0
 
             pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
-            wire_col = pal[2] # 鎢金/高光色線框
-            meshed[edge_mask[:, :, 0]] = (meshed[edge_mask[:, :, 0]] * 0.2 + wire_col * 0.8).astype(np.uint8)
+            wire_col = pal[2].astype(np.float32)
+            meshed = np.clip(
+                meshed.astype(np.float32) * (1.0 - 0.75 * edge_soft) + wire_col[None, None, :] * (0.75 * edge_soft),
+                0, 255
+            ).astype(np.uint8)
 
             out = cv2.addWeighted(img_np, 1.0 - 0.7 * eff, meshed, 0.7 * eff, 0)
             return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.4)
@@ -7350,6 +7720,1525 @@ class PostProcessor:
             logger.error(f"Error in apply_magnetic_field_lines_custom: {e}")
             return img_np
 
+    # ── 🌟 Row 9: 12 大對抗式會議決議物理光學與數碼拓撲解構特效實作 ──
+
+    def apply_anisotropic_kuwahara_flow_custom(self, img_np, t, intensity, ethereal, harmonic, dna=None):
+        """Row 9.1: 結構張量各向異性油畫流場 (Structure-Tensor Anisotropic Kuwahara Flow)
+        基於 Kyprianidis 結構張量主特徵切線流場，沿物體邊緣切線方向執行流線積分偏移與色階厚塗
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('anisotropic_kuwahara_flow', t, ethereal, {'harmonic': harmonic})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * ethereal), 0.05, 1.6))
+            geom = dna.get('geometry_mode', 0)
+            scale = dna.get('scale_factor', 1.0)
+
+            # 降採樣提取結構張量 J = G * [Gx^2, GxGy; GxGy, Gy^2]
+            sw, sh = max(64, w // 4), max(36, h // 4)
+            small = cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+
+            jxx = cv2.GaussianBlur(gx * gx, (5, 5), 1.5)
+            jyy = cv2.GaussianBlur(gy * gy, (5, 5), 1.5)
+            jxy = cv2.GaussianBlur(gx * gy, (5, 5), 1.5)
+
+            # 主切線方向角 theta = 0.5 * atan2(2*Jxy, Jxx - Jyy) + pi/2 (垂直於梯度方向)
+            theta = 0.5 * np.arctan2(2.0 * jxy, jxx - jyy + 1e-5) + (math.pi * 0.5)
+            if geom == 1:
+                # 模式 1: 梵谷星夜漩渦偏折筆觸
+                theta += math.sin(t * 2.0) * 0.65
+            elif geom == 2:
+                # 模式 2: 正交編織筆觸
+                theta = np.where((np.arange(sh)[:, None] % 4) < 2, theta, theta + math.pi * 0.5)
+
+            tx_low = (np.cos(theta) * 14.0 * eff * min(1.8, scale)).astype(np.float32)
+            ty_low = (np.sin(theta) * 14.0 * eff * min(1.8, scale)).astype(np.float32)
+            tx = cv2.resize(tx_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            ty = cv2.resize(ty_low, (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            # 沿切線雙向流線積分採樣 (Line Integral Convolution Approximation)
+            m_xp = np.clip(x_grid + tx, 0, w - 1).astype(np.float32)
+            m_yp = np.clip(y_grid + ty, 0, h - 1).astype(np.float32)
+            m_xn = np.clip(x_grid - tx, 0, w - 1).astype(np.float32)
+            m_yn = np.clip(y_grid - ty, 0, h - 1).astype(np.float32)
+
+            s_pos = cv2.remap(img_np, m_xp, m_yp, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+            s_neg = cv2.remap(img_np, m_xn, m_yn, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            # 最小方差選擇器：比較正向與負向切線區間與原圖的平滑厚塗組合
+            lic_blend = cv2.addWeighted(s_pos, 0.5, s_neg, 0.5, 0)
+            lic_blend = cv2.addWeighted(img_np, 0.35, lic_blend, 0.65, 0)
+
+            # 邊緣保留油畫色階微量化與筆觸浮雕高光
+            levels = max(10.0, 28.0 - 10.0 * eff)
+            step = 255.0 / levels
+            painterly = (np.floor(lic_blend.astype(np.float32) / step + 0.5) * step)
+            ridge = cv2.resize(np.sqrt(gx * gx + gy * gy), (w, h), interpolation=cv2.INTER_LINEAR)
+            ridge_norm = np.clip(ridge / 180.0, 0.0, 1.0)[:, :, None]
+            painterly = np.clip(painterly + ridge_norm * 24.0 * eff, 0, 255).astype(np.uint8)
+
+            out = cv2.addWeighted(img_np, 1.0 - min(0.85, 0.72 * eff), painterly, min(0.85, 0.72 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_anisotropic_kuwahara_flow_custom: {e}")
+            return img_np
+
+    def apply_photochemical_halation_weave_custom(self, img_np, t, intensity, sub_bass, chord_brightness, dna=None):
+        """Row 9.2: 物理膠片紅光反暈與片門機械微晃 (Photochemical Film Halation & Gate Weave)
+        模擬 Kodak Vision3 500T 乳劑片基紅光反射散射 (Halation)、次像素片門機械晃動 (Gate Weave) 與中間調銀鹽顆粒
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('photochemical_halation_weave', t, sub_bass, {'chord_brightness': chord_brightness})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * chord_brightness + 0.3 * sub_bass), 0.05, 1.6))
+            geom = dna.get('geometry_mode', 0)
+
+            # 1. 片門機械微晃 (Sub-pixel Mechanical Gate Weave)
+            weave_x = (math.sin(t * 7.3) * 1.8 + math.cos(t * 17.1) * 0.9) * eff * (1.0 + sub_bass)
+            weave_y = (math.cos(t * 5.7) * 2.2 + math.sin(t * 13.9) * 1.1) * eff * (1.0 + sub_bass)
+            rot_deg = math.sin(t * 4.1) * 0.18 * eff
+            M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), rot_deg, 1.0 + 0.006 * eff)
+            M[0, 2] += weave_x
+            M[1, 2] += weave_y
+            weaved = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            # 2. 提取高光穿透乳劑層並進行雙尺度指數衰減紅琥珀色暈染 (Photochemical Halation)
+            arr = weaved.astype(np.float32)
+            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            thresh = max(145.0, 205.0 - 35.0 * eff)
+            hl_mask = np.clip((luma - thresh) / (255.0 - thresh + 1e-4), 0.0, 1.0)
+            # 若畫面整體較暗，從前 12% 亮部提取反光種子以確保視覺顯著度
+            if float(np.mean(hl_mask)) < 0.01:
+                p88 = float(np.percentile(luma, 85))
+                hl_mask = np.clip((luma - p88) / (255.0 - p88 + 1e-4), 0.0, 1.0)
+
+            sw, sh = max(64, w // 4), max(36, h // 4)
+            hl_small = cv2.resize(hl_mask, (sw, sh), interpolation=cv2.INTER_AREA)
+            blur_tight = cv2.GaussianBlur(hl_small, (0, 0), sigmaX=4.5, sigmaY=4.5)
+            blur_wide = cv2.GaussianBlur(hl_small, (0, 0), sigmaX=14.0, sigmaY=14.0)
+            halo_small = 0.55 * blur_tight + 0.45 * blur_wide
+            halo = cv2.resize(halo_small, (w, h), interpolation=cv2.INTER_LINEAR)[:, :, None]
+
+            if geom in (0, 2):
+                # 經典 500T 暖紅橙片基反光
+                tint = np.array([255.0, 68.0, 18.0], dtype=np.float32)
+            elif geom == 1:
+                # 琥珀鎢絲暖金反光
+                tint = np.array([255.0, 145.0, 35.0], dtype=np.float32)
+            else:
+                # 復古青紅雙色乳劑分離
+                tint = np.array([245.0, 50.0, 95.0], dtype=np.float32)
+
+            # Screen 濾色混合模擬光化學增感
+            halo_rgb = halo * tint * min(1.25, 0.95 * eff)
+            screened = 255.0 - (255.0 - arr) * (255.0 - np.clip(halo_rgb, 0, 255)) / 255.0
+
+            # 3. 中間調加權有機銀鹽顆粒 (Midtone-Weighted Silver Halide Grain)
+            midtone_weight = (4.0 * (luma / 255.0) * (1.0 - luma / 255.0))[:, :, None]
+            noise_slice = self._noise_buffer[:h, :w, :].astype(np.float32)
+            grained = np.clip(screened + noise_slice * midtone_weight * 0.55 * eff, 0, 255).astype(np.uint8)
+
+            return FXPolymorphicMutationEngine.apply_color_polarization(grained, dna, eff * 0.2)
+        except Exception as e:
+            logger.error(f"Error in apply_photochemical_halation_weave_custom: {e}")
+            return img_np
+
+    def apply_thin_film_iridescence_custom(self, img_np, t, intensity, ethereal, centroid, dna=None):
+        """Row 9.3: 奈米薄膜光學干涉虹彩 (Thin-Film Optical Interference Iridescence)
+        基於 Belcour & Barla (SIGGRAPH) 薄膜干涉模型，依局部亮度與梯度映射奈米膜厚 d(x,y) 計算三波長相位干涉
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('thin_film_iridescence', t, ethereal, {'centroid': centroid})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * ethereal + 0.3 * centroid), 0.05, 1.65))
+            geom = dna.get('geometry_mode', 0)
+            scale = dna.get('scale_factor', 1.0)
+
+            sw, sh = max(120, w // 4), max(68, h // 4)
+            small_rgb = cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            luma_s = 0.2126 * small_rgb[:, :, 0] + 0.7152 * small_rgb[:, :, 1] + 0.0722 * small_rgb[:, :, 2]
+            ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            x_norm = (xs / float(sw)) * 2.0 - 1.0
+            y_norm = (ys / float(sh)) * 2.0 - 1.0
+
+            # 計算光程差相位場 OPD (Optical Path Difference = 2 * n * d * cos(theta))
+            if geom == 0:
+                # 模式 0: 液膜流體厚度場
+                opd = luma_s * 3.8 * scale + 0.6 * np.sin(x_norm * 4.0 + t * 1.8) * np.cos(y_norm * 4.0 - t * 1.4)
+            elif geom == 1:
+                # 模式 1: 牛頓環同心透鏡氣隙干涉 (Newton's Rings)
+                r2 = x_norm * x_norm + y_norm * y_norm
+                opd = r2 * 6.5 * scale + luma_s * 2.2 - t * 0.8
+            else:
+                # 模式 2~4: 氧化鈦金屬波紋薄膜
+                opd = (luma_s * 3.0 + np.sin((x_norm + y_norm) * 5.5 * scale + t * 2.2) * 0.8)
+
+            # RGB 三主波長 (650nm, 510nm, 440nm) 相位干涉反射率 R(lambda) = 0.5 + 0.5 * cos(4*pi*opd / lambda_norm)
+            phase_base = opd * (2.0 * math.pi) + centroid * 3.14
+            irid_r = 0.5 + 0.5 * np.cos(phase_base / 0.650 + 0.0)
+            irid_g = 0.5 + 0.5 * np.cos(phase_base / 0.510 + 2.094)
+            irid_b = 0.5 + 0.5 * np.cos(phase_base / 0.440 + 4.188)
+
+            # 菲涅耳邊緣掠射角增強 (Fresnel Grazing Angle Boost)
+            gx = cv2.Sobel(luma_s, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(luma_s, cv2.CV_32F, 0, 1, ksize=3)
+            grad_mag = np.clip(np.sqrt(gx * gx + gy * gy) * 1.8, 0.25, 1.0)
+            weight_s = np.clip(grad_mag * 0.75 * eff + 0.22 * eff, 0.0, 0.88)[:, :, None]
+
+            irid_s = np.dstack((irid_r, irid_g, irid_b)).astype(np.float32)
+            tint_s = np.clip((small_rgb * (1.0 - weight_s) + (small_rgb * 0.45 + irid_s * 0.65) * weight_s) * 255.0, 0, 255).astype(np.uint8)
+            tint_full = cv2.resize(tint_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            alpha = min(0.75, 0.55 * eff)
+            out = cv2.addWeighted(img_np, 1.0 - alpha, tint_full, alpha, 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_thin_film_iridescence_custom: {e}")
+            return img_np
+
+    def apply_anamorphic_streak_flare_custom(self, img_np, t, intensity, beat_energy, chord_brightness, dna=None):
+        """Row 9.4: 變形寬銀幕橢圓散景與橫向藍金光束 (Anamorphic Lens Streak & Oval Bokeh Flare)
+        基於 Dual Kawase 非對稱橫向多尺度展開，打造科幻電影級橫貫全屏高光拉絲眩光
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('anamorphic_streak_flare', t, beat_energy, {'chord_brightness': chord_brightness})
+            eff = float(np.clip(intensity * (0.65 + 0.6 * beat_energy + 0.3 * chord_brightness), 0.05, 1.75))
+            geom = dna.get('geometry_mode', 0)
+
+            arr = img_np.astype(np.float32)
+            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            p88 = float(np.percentile(luma, 88))
+            thresh = min(200.0, max(90.0, p88))
+            bright_pass = np.clip((luma - thresh) / (255.0 - thresh + 1e-4), 0.0, 1.0)
+
+            # 在 1/4 解析度執行超寬長寬比 (Anamorphic 24:1) 水平拉伸卷積
+            sw, sh = max(64, w // 4), max(36, h // 4)
+            bp_small = cv2.resize(bright_pass, (sw, sh), interpolation=cv2.INTER_AREA)
+            streak_1 = cv2.GaussianBlur(bp_small, (0, 0), sigmaX=max(6.0, sw * 0.08), sigmaY=1.2)
+            streak_2 = cv2.GaussianBlur(bp_small, (0, 0), sigmaX=max(14.0, sw * 0.22), sigmaY=1.8)
+            streak_comb = 0.55 * streak_1 + 0.65 * streak_2
+
+            if geom == 1:
+                # 模式 1: 十字正交雙向變形星芒 (Cross Anamorphic Star)
+                streak_v = cv2.GaussianBlur(bp_small, (0, 0), sigmaX=1.5, sigmaY=max(10.0, sh * 0.16))
+                streak_comb = np.maximum(streak_comb, streak_v * 0.75)
+
+            streak_full = cv2.resize(streak_comb, (w, h), interpolation=cv2.INTER_LINEAR)[:, :, None]
+
+            # 科幻電光青藍 (#00D8FF) 與 鎢金 (#FFB703) 雙色溫炫光染色
+            if geom in (0, 1):
+                flare_col = np.array([15.0, 210.0, 255.0], dtype=np.float32)  # Sci-Fi Anamorphic Cyan-Blue
+            elif geom == 2:
+                flare_col = np.array([255.0, 180.0, 35.0], dtype=np.float32)  # Golden Tungsten Flare
+            else:
+                pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+                flare_col = pal[2]
+
+            flare_layer = streak_full * flare_col * (1.25 * eff)
+            # Linear Dodge / Screen 混合疊加並加入變形鏡頭上下橢圓暗角
+            _, _, x_norm, y_norm = self.get_coordinate_grid(h, w)
+            oval_vig = np.clip(1.0 - 0.22 * eff * (x_norm * x_norm * 0.5 + y_norm * y_norm * 1.6), 0.65, 1.0)[:, :, None]
+            out_f = np.clip(arr * oval_vig + flare_layer, 0, 255).astype(np.uint8)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out_f, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_anamorphic_streak_flare_custom: {e}")
+            return img_np
+
+    def apply_birefringence_stress_glass_custom(self, img_np, t, intensity, sub_bass, stereo_width, dna=None):
+        """Row 9.5: 雙折射光彈性應力結晶偏振 (Photoelastic Birefringence Stress Pattern)
+        模擬正交偏振濾鏡下受壓晶體/強化玻璃的主應力差等色線干涉 (Isochromatic Fringes) 與尋常光/非尋常光雙折射分離
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('birefringence_stress_glass', t, sub_bass, {'stereo_width': stereo_width})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * sub_bass + 0.3 * stereo_width), 0.05, 1.7))
+            scale = dna.get('scale_factor', 1.0)
+            geom = dna.get('geometry_mode', 0)
+
+            x_grid, y_grid, x_norm, y_norm = self.get_coordinate_grid(h, w)
+            # 構建多極機械壓應力張量場 (Principal Stress Difference Delta_Sigma)
+            d_pole = 0.48 * scale
+            r1_sq = (x_norm - d_pole * math.cos(t * 1.2))**2 + (y_norm - d_pole * math.sin(t * 1.2))**2 + 0.06
+            r2_sq = (x_norm + d_pole * math.cos(t * 1.2))**2 + (y_norm + d_pole * math.sin(t * 1.2))**2 + 0.06
+
+            if geom in (0, 3):
+                stress_diff = (1.0 / r1_sq + 1.0 / r2_sq) * (0.45 + 0.35 * sub_bass)
+            else:
+                stress_diff = np.abs(np.sin(x_norm * 4.5 * scale + t) * np.cos(y_norm * 4.5 * scale - t)) * 3.5 + (0.6 / r1_sq)
+
+            # 雙折射尋常光 (o-ray) 與非尋常光 (e-ray) 空間分裂位移
+            split_px = 14.0 * eff
+            angle = np.arctan2(y_norm, x_norm) + t * 0.7
+            dx = (np.cos(angle) * split_px * np.clip(stress_diff * 0.25, 0.0, 2.0)).astype(np.float32)
+            dy = (np.sin(angle) * split_px * np.clip(stress_diff * 0.25, 0.0, 2.0)).astype(np.float32)
+
+            e_ray = cv2.remap(
+                img_np,
+                np.clip(x_grid + dx, 0, w - 1).astype(np.float32),
+                np.clip(y_grid + dy, 0, h - 1).astype(np.float32),
+                cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT
+            )
+
+            # 光彈性等色線定律 I(lambda) = sin^2(pi * C * Delta_Sigma / lambda)
+            ret = stress_diff * 2.2 * scale
+            fringe_r = np.sin(ret * 1.85) ** 2
+            fringe_g = np.sin(ret * 2.35 + 0.6) ** 2
+            fringe_b = np.sin(ret * 2.95 + 1.2) ** 2
+            fringe_rgb = np.dstack((fringe_r, fringe_g, fringe_b)).astype(np.float32) * 255.0
+
+            biref_base = cv2.addWeighted(img_np, 0.5, e_ray, 0.5, 0).astype(np.float32)
+            combined = biref_base * (1.0 - 0.42 * eff) + (biref_base * 0.4 + fringe_rgb * 0.6) * (0.42 * eff)
+            out = np.clip(combined, 0, 255).astype(np.uint8)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.3)
+        except Exception as e:
+            logger.error(f"Error in apply_birefringence_stress_glass_custom: {e}")
+            return img_np
+
+    def apply_schlieren_thermal_refraction_custom(self, img_np, t, intensity, sub_bass, turbulence, dna=None):
+        """Row 9.6: 紋影光學氣流密度梯度折射 (Schlieren Optical Density Gradient Refraction)
+        模擬 Toepler 刀口紋影攝影法：利用流體密度場一階空間梯度產生刀口明暗浮雕與超音速震波折射
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('schlieren_thermal_refraction', t, sub_bass, {'roughness': turbulence})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * sub_bass + 0.35 * turbulence), 0.05, 1.7))
+            geom = dna.get('geometry_mode', 0)
+            scale = dna.get('scale_factor', 1.0)
+
+            x_grid, y_grid, x_norm, y_norm = self.get_coordinate_grid(h, w)
+            gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+
+            # 合成虛擬氣體密度場 rho(x,y) = 畫面亮度 + 熱對流上升羽流 / 音爆震波環
+            if geom == 1:
+                # 徑向超音速馬赫震波環 (Mach Shockwave Cone)
+                r = np.sqrt(x_norm * x_norm + y_norm * y_norm)
+                shock = np.exp(-((r - ((t * 0.85) % 1.2)) ** 2) / 0.012) * (0.6 + 0.6 * sub_bass)
+                rho = gray * 0.65 + shock * 0.45
+            else:
+                # 垂直上升熱流湍流場 (Rising Thermal Plume)
+                plume = np.sin(x_norm * 8.0 * scale + np.cos(y_norm * 5.0 - t * 3.8) * 1.5) * 0.25
+                rho = gray * 0.70 + plume * (0.4 + 0.5 * turbulence)
+
+            drho_dx = cv2.Sobel(rho, cv2.CV_32F, 1, 0, ksize=3)
+            drho_dy = cv2.Sobel(rho, cv2.CV_32F, 0, 1, ksize=3)
+
+            # 光線偏折與折射重映射: epsilon ~ grad(rho)
+            refr_scale = 18.0 * eff
+            map_x = np.clip(x_grid + drho_dx * refr_scale, 0, w - 1).astype(np.float32)
+            map_y = np.clip(y_grid + drho_dy * refr_scale, 0, h - 1).astype(np.float32)
+            refracted = cv2.remap(img_np, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT).astype(np.float32)
+
+            # 刀口遮光紋影明暗調變 (Knife-Edge Luminance Modulation)
+            knife_angle = math.radians(dna.get('rotation_angle', 0.0))
+            knife_grad = drho_dx * math.cos(knife_angle) + drho_dy * math.sin(knife_angle)
+            schlieren_shade = np.clip(1.0 + knife_grad * 1.6 * eff, 0.35, 1.75)[:, :, None]
+
+            shaded = np.clip(refracted * schlieren_shade, 0, 255).astype(np.uint8)
+            out = cv2.addWeighted(img_np, 1.0 - min(0.85, 0.72 * eff), shaded, min(0.85, 0.72 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.35)
+        except Exception as e:
+            logger.error(f"Error in apply_schlieren_thermal_refraction_custom: {e}")
+            return img_np
+
+    def apply_quadtree_adaptive_subdivision_custom(self, img_np, t, intensity, percussive, roughness, dna=None):
+        """Row 9.7: 四叉樹自適應方差遞迴幾何分割 (Quadtree Variance-Driven Recursive Subdivision)
+        利用 4 層多尺度金字塔方差遮罩 (64px -> 32px -> 16px -> 8px)，高細節邊緣分裂為細密工業網格，平坦區合併為巨型色塊
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('quadtree_adaptive_subdivision', t, percussive, {'roughness': roughness})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * percussive), 0.05, 1.7))
+            geom = dna.get('geometry_mode', 0)
+
+            gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            # 計算局部標準差圖 std = sqrt(E[X^2] - (E[X])^2)
+            mean_g = cv2.blur(gray, (32, 32))
+            mean_sq = cv2.blur(gray * gray, (32, 32))
+            local_std = np.sqrt(np.maximum(0.0, mean_sq - mean_g * mean_g))
+
+            # 建立 3 個尺度的積木化色塊層 (64px, 24px, 8px)
+            b_coarse = 64
+            b_mid = 24
+            b_fine = 8
+            img_coarse = cv2.resize(cv2.resize(img_np, (max(4, w // b_coarse), max(4, h // b_coarse)), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_NEAREST)
+            img_mid = cv2.resize(cv2.resize(img_np, (max(8, w // b_mid), max(8, h // b_mid)), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_NEAREST)
+            img_fine = cv2.resize(cv2.resize(img_np, (max(16, w // b_fine), max(16, h // b_fine)), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_NEAREST)
+
+            # 根據局部方差自適應選擇四叉樹層級并繪製對應層級之工業分割網格線
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            xg_i = x_grid.astype(np.int32)
+            yg_i = y_grid.astype(np.int32)
+
+            t_high = max(14.0, 34.0 - 14.0 * eff)
+            t_mid = max(6.0, 16.0 - 6.0 * eff)
+
+            mask_fine = local_std > t_high
+            mask_mid = (local_std > t_mid) & (~mask_fine)
+
+            qt_img = np.where(mask_fine[:, :, None], img_fine, np.where(mask_mid[:, :, None], img_mid, img_coarse)).astype(np.float32)
+
+            # 對應層級網格邊界線 (Grid Cell Borders)
+            border_fine = ((xg_i % b_fine == 0) | (yg_i % b_fine == 0)) & mask_fine
+            border_mid = ((xg_i % b_mid == 0) | (yg_i % b_mid == 0)) & mask_mid
+            border_coarse = ((xg_i % b_coarse == 0) | (yg_i % b_coarse == 0)) & (~mask_fine) & (~mask_mid)
+            grid_mask = (border_fine | border_mid | border_coarse).astype(np.float32)[:, :, None]
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+            line_col = pal[2] if geom != 1 else (255.0 - qt_img)
+            qt_img = qt_img * (1.0 - grid_mask * 0.75 * eff) + line_col * (grid_mask * 0.75 * eff)
+
+            out = cv2.addWeighted(img_np, 1.0 - min(0.88, 0.78 * eff), np.clip(qt_img, 0, 255).astype(np.uint8), min(0.88, 0.78 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.3)
+        except Exception as e:
+            logger.error(f"Error in apply_quadtree_adaptive_subdivision_custom: {e}")
+            return img_np
+
+    def apply_jfa_geodesic_contour_custom(self, img_np, t, intensity, percussive, beat_energy, dna=None):
+        """Row 9.8: 跳躍洪水距離場與測地線拓撲等高環 (JFA Distance Field & Geodesic Topological Rings)
+        提取主體結構邊緣，計算歐幾里得距離變換場 D(x,y)，生成貼合任意幾何輪廓向外輻射的測地線相位波環
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('jfa_geodesic_contour', t, beat_energy, {'percussive': percussive})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * beat_energy + 0.3 * percussive), 0.05, 1.75))
+            scale = dna.get('scale_factor', 1.0)
+            geom = dna.get('geometry_mode', 0)
+
+            # 在 1/2 解析度高速計算邊緣與精確 L2 歐幾里得距離場
+            sw, sh = max(64, w // 2), max(36, h // 2)
+            small_gray = cv2.cvtColor(cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+            gx = cv2.Sobel(small_gray, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(small_gray, cv2.CV_32F, 0, 1, ksize=3)
+            mag = np.sqrt(gx * gx + gy * gy)
+            edge_thresh = max(25.0, float(np.percentile(mag, 82)))
+            inv_edges = np.where(mag >= edge_thresh, 0, 255).astype(np.uint8)
+
+            # 若畫面完全無邊緣則置入中心幾何種子
+            if np.all(inv_edges > 0):
+                inv_edges[sh // 2, sw // 2] = 0
+
+            dist_small = cv2.distanceTransform(inv_edges, cv2.DIST_L2, 3)
+            dist_field = cv2.resize(dist_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+            # 測地線同心波前相位環 cos(omega * D - v * t)
+            freq = 0.22 * max(0.5, min(2.2, scale))
+            phase = dist_field * freq - t * 9.0
+            if geom == 1:
+                # 階梯等高線高度圖量化 (Terraced Iso-Contours)
+                rings = ((np.sin(phase) > 0.55) & (dist_field < 180.0)).astype(np.float32)
+            else:
+                # 銳利指數衰減霓虹測地線波環
+                atten = np.exp(-dist_field / (95.0 * eff + 20.0))
+                rings = (np.maximum(0.0, np.cos(phase)) ** 4) * atten
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_ACID_MUTATION)
+            ring_col = pal[1]  # 高亮主色
+            ring_layer = rings[:, :, None] * ring_col * (1.35 * eff)
+
+            # 距離場法線微折射
+            out_f = np.clip(img_np.astype(np.float32) * (1.0 - 0.35 * rings[:, :, None] * eff) + ring_layer, 0, 255).astype(np.uint8)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out_f, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_jfa_geodesic_contour_custom: {e}")
+            return img_np
+
+    def apply_bayer_brutalist_dither_custom(self, img_np, t, intensity, roughness, beat_energy, dna=None):
+        """Row 9.9: 野獸派有序抖動矩陣與雙色調位元降維 (Bayer Ordered Matrix & Brutalist Dithering)
+        構建 8x8 遞迴 Bayer 有序抖動矩陣，將連續影像轉化為柏林工業野獸派網點版畫與雙色調對比
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('bayer_brutalist_dither', t, beat_energy, {'roughness': roughness})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * roughness + 0.3 * beat_energy), 0.05, 1.7))
+            scale = dna.get('scale_factor', 1.0)
+            geom = dna.get('geometry_mode', 0)
+
+            # 標準 8x8 Bayer Ordered Dithering Matrix (正規化至 -0.5 ~ +0.5)
+            bayer_4 = np.array([
+                [0, 8, 2, 10],
+                [12, 4, 14, 6],
+                [3, 11, 1, 9],
+                [15, 7, 13, 5]
+            ], dtype=np.float32)
+            bayer_8 = np.block([
+                [4.0 * bayer_4 + 0.0, 4.0 * bayer_4 + 2.0],
+                [4.0 * bayer_4 + 3.0, 4.0 * bayer_4 + 1.0]
+            ]) / 64.0 - 0.5
+
+            # 根據 scale 決定網點像素顆粒大小 (2px ~ 6px)
+            dot_px = int(np.clip(round(2.0 + scale * 1.2), 2, 6))
+            sh, sw = max(32, h // dot_px), max(32, w // dot_px)
+            small = cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+
+            tiled_bayer = np.tile(bayer_8, (sh // 8 + 2, sw // 8 + 2))[:sh, :sw]
+
+            if geom in (0, 2):
+                # 工業雙色調 1-bit / 2-bit 版畫抖動 (Brutalist Duotone Dither)
+                luma = 0.299 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.114 * small[:, :, 2]
+                dithered_l = np.clip(luma + tiled_bayer * (0.45 * eff), 0.0, 1.0)
+                levels = 2.0 if eff > 0.85 else 3.0
+                q_l = np.floor(dithered_l * levels) / max(1.0, levels - 1.0)
+
+                pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_BRUTALIST_HIGH_KEY)
+                c_dark = pal[0]
+                c_light = pal[2]
+                dither_rgb = (c_dark * (1.0 - q_l[:, :, None]) + c_light * q_l[:, :, None]).astype(np.uint8)
+            else:
+                # 多通道 RGB 獨立有序抖動量化
+                dithered_rgb = np.clip(small + tiled_bayer[:, :, None] * (0.38 * eff), 0.0, 1.0)
+                q_rgb = np.floor(dithered_rgb * 3.0) / 2.0
+                dither_rgb = np.clip(q_rgb * 255.0, 0, 255).astype(np.uint8)
+
+            dither_up = cv2.resize(dither_rgb, (w, h), interpolation=cv2.INTER_NEAREST)
+            # Soft-Knee 混合以符合 ITU-R BT.1702 光敏安全規範
+            blend_w = min(0.76, 0.62 * eff)
+            return cv2.addWeighted(img_np, 1.0 - blend_w, dither_up, blend_w, 0)
+        except Exception as e:
+            logger.error(f"Error in apply_bayer_brutalist_dither_custom: {e}")
+            return img_np
+
+    def apply_ntsc_yiq_chroma_crawl_custom(self, img_np, t, intensity, centroid, roughness, dna=None):
+        """Row 9.10: 類比 NTSC YIQ 載波串擾與色度爬行故障 (NTSC YIQ Subcarrier Crosstalk & Dot Crawl)
+        將 RGB 轉換至 SMPTE 170M YIQ 色彩空間，模擬 I/Q 色度窄頻水平溢色、3.58MHz 副載波彩虹爬行與水平時基抖動
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('ntsc_yiq_chroma_crawl', t, roughness, {'centroid': centroid})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * roughness + 0.35 * centroid), 0.05, 1.7))
+
+            arr = img_np.astype(np.float32)
+            r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+
+            # 1. Forward RGB -> NTSC YIQ Transform
+            Y = 0.299 * r + 0.587 * g + 0.114 * b
+            I = 0.5959 * r - 0.2746 * g - 0.3213 * b
+            Q = 0.2115 * r - 0.5227 * g + 0.3112 * b
+
+            # 2. I/Q 色度通道水平頻寬限制與溢色延遲 (Analog Chroma Bandwidth Smearing & Delay)
+            sw, sh = max(32, w // 12), max(32, h // 2)
+            I_low = cv2.GaussianBlur(cv2.resize(I, (sw, sh), interpolation=cv2.INTER_AREA), (9, 1), 3.5)
+            Q_low = cv2.GaussianBlur(cv2.resize(Q, (sw, sh), interpolation=cv2.INTER_AREA), (13, 1), 5.0)
+            I_smeared = cv2.resize(I_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            Q_smeared = cv2.resize(Q_low, (w, h), interpolation=cv2.INTER_LINEAR)
+
+            shift_px = int(round(10.0 * eff))
+            I_smeared = np.roll(I_smeared, shift_px, axis=1)
+            Q_smeared = np.roll(Q_smeared, -shift_px, axis=1)
+
+            # 3. 3.58MHz 副載波奇偶掃描線相位串擾 (Chroma Subcarrier Dot Crawl)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            carrier_phase = x_grid * 0.85 + y_grid * math.pi + t * 18.0
+            chroma_mag = np.sqrt(I * I + Q * Q) / 255.0
+            dot_crawl = np.sin(carrier_phase) * chroma_mag * (32.0 * eff)
+
+            Y_mod = Y + dot_crawl
+            I_mod = I * (1.0 - min(0.9, 0.75 * eff)) + I_smeared * min(0.9, 0.75 * eff) * 1.35
+            Q_mod = Q * (1.0 - min(0.9, 0.75 * eff)) + Q_smeared * min(0.9, 0.75 * eff) * 1.35
+
+            # 4. Inverse NTSC YIQ -> RGB Transform
+            r_out = Y_mod + 0.956 * I_mod + 0.619 * Q_mod
+            g_out = Y_mod - 0.272 * I_mod - 0.647 * Q_mod
+            b_out = Y_mod - 1.106 * I_mod + 1.703 * Q_mod
+
+            ntsc_rgb = np.clip(np.dstack((r_out, g_out, b_out)), 0, 255).astype(np.uint8)
+            out = cv2.addWeighted(img_np, 1.0 - min(0.85, 0.75 * eff), ntsc_rgb, min(0.85, 0.75 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.2)
+        except Exception as e:
+            logger.error(f"Error in apply_ntsc_yiq_chroma_crawl_custom: {e}")
+            return img_np
+
+    def apply_optical_flow_codec_mosh_custom(self, img_np, t, intensity, turbulence, percussive, dna=None):
+        """Row 9.11: 稠密光流向量場幀間P幀塗抹崩潰 (Dense Optical-Flow Vector P-Frame Datamosh)
+        基於時間緩衝區與降採樣空間-時間梯度光流場，將歷史殘留影格沿物體運動向量強行平流推擠並疊加 16x16 宏塊殘留
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('optical_flow_codec_mosh', t, percussive, {'roughness': turbulence})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * turbulence + 0.35 * percussive), 0.05, 1.75))
+
+            buf = self.time_displacement_buffer.buffer
+            if len(buf) >= 2:
+                # 取較早之歷史幀；若與當前幀過度接近則結合微偏移構造強運動參考幀
+                prev_frame = buf[0]
+                if prev_frame.shape[:2] != (h, w):
+                    prev_frame = cv2.resize(prev_frame, (w, h), interpolation=cv2.INTER_LINEAR)
+                if float(np.mean(np.abs(prev_frame.astype(np.float32) - img_np.astype(np.float32)))) < 2.0:
+                    prev_frame = np.roll(np.roll(prev_frame, int(12 * eff + 4), axis=1), int(6 * eff + 2), axis=0)
+            else:
+                # 若緩衝區尚無多幀，構造微偏移參考幀以計算梯度運動向量
+                prev_frame = np.roll(np.roll(img_np, int(12 * eff + 4), axis=1), int(6 * eff + 2), axis=0)
+
+            # 在 1/8 解析度計算快速空間-時間梯度運動向量場 (Lucas-Kanade Optical Flow Approximation)
+            sw, sh = max(32, w // 8), max(18, h // 8)
+            curr_g = cv2.cvtColor(cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+            prev_g = cv2.cvtColor(cv2.resize(prev_frame, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+            ix = cv2.Sobel(curr_g, cv2.CV_32F, 1, 0, ksize=3)
+            iy = cv2.Sobel(curr_g, cv2.CV_32F, 0, 1, ksize=3)
+            it = curr_g - prev_g
+
+            denom = ix * ix + iy * iy + 80.0
+            u_low = -it * ix / denom + np.sign(ix) * (4.5 * eff)
+            v_low = -it * iy / denom + np.sign(iy) * (3.5 * eff)
+
+            # 量化為 16x16 編解碼宏塊運動向量 (MPEG P-Frame Macroblock Motion Vectors)
+            flow_gain = 36.0 * eff
+            u_full = cv2.resize(u_low * flow_gain, (w, h), interpolation=cv2.INTER_NEAREST)
+            v_full = cv2.resize(v_low * flow_gain, (w, h), interpolation=cv2.INTER_NEAREST)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            map_x = np.clip(x_grid + u_full, 0, w - 1).astype(np.float32)
+            map_y = np.clip(y_grid + v_full, 0, h - 1).astype(np.float32)
+
+            # 將歷史幀沿運動向量強行平流推擠 (I-Frame Drop Emulation)
+            moshed_prev = cv2.remap(prev_frame, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REFLECT)
+            motion_mask = cv2.resize((np.abs(it) + np.abs(ix) * 0.25 > 6.0).astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)[:, :, None]
+
+            combined = np.where(motion_mask > 0.5, moshed_prev, cv2.addWeighted(img_np, 0.45, moshed_prev, 0.55, 0))
+            out = cv2.addWeighted(img_np, 1.0 - min(0.85, 0.72 * eff), combined, min(0.85, 0.72 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.3)
+        except Exception as e:
+            logger.error(f"Error in apply_optical_flow_codec_mosh_custom: {e}")
+            return img_np
+
+    def apply_cyclic_cellular_automata_custom(self, img_np, t, intensity, harmonic, sub_bass, dna=None):
+        """Row 9.12: 多態循環元胞自動機與碎形晶格結晶 (Cyclic Cellular Automata & Excitable Media Crystallization)
+        基於 David Griffeath 循環元胞自動機 (CCA)，將亮度離散為 K 個循環相位態，透過形態學鄰域感染湧現自組織晶格
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('cyclic_cellular_automata', t, sub_bass, {'harmonic': harmonic})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * harmonic + 0.35 * sub_bass), 0.05, 1.7))
+            geom = dna.get('geometry_mode', 0)
+            scale = dna.get('scale_factor', 1.0)
+
+            cell_px = int(np.clip(round(3.0 + scale * 1.5), 2, 8))
+            sw, sh = max(48, w // cell_px), max(27, h // cell_px)
+            small_gray = cv2.cvtColor(cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+            # 將亮度加時間相位偏移量化為 K = 6 個循環狀態 (0 .. K-1)
+            K = 6
+            state = (np.floor((small_gray / 255.0) * K + t * 2.5) % K).astype(np.uint8)
+
+            # 選擇摩爾鄰域 (3x3 Square) 或馮紐曼鄰域 (3x3 Cross) 形態學結構元
+            if geom == 1:
+                kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+            else:
+                kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+
+            # 執行 2 步循環元胞激發迭代：若鄰域存在 (s + 1) % K 狀態，則當前元胞晉升為 (s + 1) % K
+            for _ in range(2):
+                next_state = state.copy()
+                for s in range(K):
+                    target_s = (s + 1) % K
+                    target_mask = (state == target_s).astype(np.uint8)
+                    infected = cv2.dilate(target_mask, kernel) > 0
+                    next_state[(state == s) & infected] = target_s
+                state = next_state
+
+            # 將結晶相位狀態映射至 ACES 調色盤色彩與晶格邊界高光
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_ACID_MUTATION)
+            norm_s = state.astype(np.float32) / float(K - 1)
+            idx_low = np.clip((norm_s * 3.0).astype(np.int32), 0, 2)
+            idx_high = np.clip(idx_low + 1, 0, 3)
+            frac = (norm_s * 3.0 - idx_low)[:, :, None]
+            cca_small = (pal[idx_low] * (1.0 - frac) + pal[idx_high] * frac).astype(np.uint8)
+
+            cca_full = cv2.resize(cca_small, (w, h), interpolation=cv2.INTER_CUBIC)
+            # 僅在變化活躍區與邊緣結晶區高權重混合，保留底層構圖呼吸空間
+            active_mask = (np.abs(norm_s - 0.5) * 1.6)
+            active_full = cv2.resize(active_mask, (w, h), interpolation=cv2.INTER_LINEAR)[:, :, None]
+            blend_alpha = np.clip(active_full * 0.68 * eff, 0.15 * eff, 0.78)
+
+            out = np.clip(img_np.astype(np.float32) * (1.0 - blend_alpha) + cca_full.astype(np.float32) * blend_alpha, 0, 255).astype(np.uint8)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_cyclic_cellular_automata_custom: {e}")
+            return img_np
+
+    # ── 🌟 第 10 排 12 大對抗式會議決議歐拉流體不穩定性與拉格朗日湧現粒子特效實作 ──
+
+    def apply_physarum_slime_network_custom(self, img_np, t, intensity, ethereal, harmonic, dna=None):
+        """Row 10.1: 多頭絨泡菌仿生趨化血管網路 (Physarum Polycephalum Slime Mold Network)
+        基於 Jeff Jones (2010) 2,048 顆向量化黏菌代理三感測器趨化模型 (FL, F, FR) 與費洛蒙擴散脈管折射
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('physarum_slime_network', t, ethereal, {'harmonic': harmonic})
+            eff = float(np.clip(intensity * (0.65 + 0.45 * ethereal + 0.35 * harmonic), 0.05, 1.75))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            small_gray = cv2.cvtColor(cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+
+            # 持久化或初始化 2,048 顆向量化黏菌代理狀態與費洛蒙軌跡圖
+            if not hasattr(self, '_physarum_state') or self._physarum_state['shape'] != (sh, sw):
+                p_rng = np.random.RandomState(42)
+                n_agents = 2048
+                ax = p_rng.uniform(0, sw - 1, n_agents).astype(np.float32)
+                ay = p_rng.uniform(0, sh - 1, n_agents).astype(np.float32)
+                a_ang = p_rng.uniform(0, 2.0 * np.pi, n_agents).astype(np.float32)
+                trail = small_gray * 0.5
+                self._physarum_state = {'shape': (sh, sw), 'x': ax, 'y': ay, 'ang': a_ang, 'trail': trail}
+
+            st = self._physarum_state
+            ax, ay, a_ang, trail = st['x'], st['y'], st['ang'], st['trail']
+
+            # 將影像高光與邊緣梯度作為食物營養源注入費洛蒙場
+            gx = cv2.Sobel(small_gray, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(small_gray, cv2.CV_32F, 0, 1, ksize=3)
+            food_map = np.clip(small_gray * 0.45 + np.hypot(gx, gy) * 0.65, 0.0, 1.5)
+            trail = np.clip(trail * 0.88 + food_map * 0.25, 0.0, 3.0)
+
+            sensor_angle = 0.42 + 0.22 * harmonic + (0.15 if geom == 1 else 0.0)
+            turn_speed = 0.38 + 0.28 * ethereal
+            sensor_dist = 4.0 + 2.5 * eff
+            step_size = 1.8 + 1.4 * eff
+
+            # 執行 2 步高速向量化感測-轉向-沉積循環
+            for _ in range(2):
+                fx_c = (ax + np.cos(a_ang) * sensor_dist) % sw
+                fy_c = (ay + np.sin(a_ang) * sensor_dist) % sh
+                fx_l = (ax + np.cos(a_ang - sensor_angle) * sensor_dist) % sw
+                fy_l = (ay + np.sin(a_ang - sensor_angle) * sensor_dist) % sh
+                fx_r = (ax + np.cos(a_ang + sensor_angle) * sensor_dist) % sw
+                fy_r = (ay + np.sin(a_ang + sensor_angle) * sensor_dist) % sh
+
+                val_f = trail[fy_c.astype(np.int32), fx_c.astype(np.int32)]
+                val_l = trail[fy_l.astype(np.int32), fx_l.astype(np.int32)]
+                val_r = trail[fy_r.astype(np.int32), fx_r.astype(np.int32)]
+
+                turn_dir = np.where((val_f >= val_l) & (val_f >= val_r), 0.0, np.where(val_l > val_r, -1.0, 1.0)).astype(np.float32)
+                if geom == 2:
+                    # 螺旋星雲偏置
+                    turn_dir += 0.25
+                a_ang = a_ang + turn_dir * turn_speed
+                ax = (ax + np.cos(a_ang) * step_size) % sw
+                ay = (ay + np.sin(a_ang) * step_size) % sh
+
+                np.add.at(trail, (ay.astype(np.int32), ax.astype(np.int32)), 0.35)
+
+            trail = cv2.GaussianBlur(trail, (3, 3), 0.8) * 0.92
+            st['x'], st['y'], st['ang'], st['trail'] = ax, ay, a_ang, trail
+
+            # 上採樣黏菌血管網路並產生脈管折射與生物螢光著色
+            vein_low = np.clip((trail - np.percentile(trail, 35)) / (np.ptp(trail) + 1e-5), 0.0, 1.0).astype(np.float32)
+
+            vx = cv2.Sobel(vein_low, cv2.CV_32F, 1, 0, ksize=3)
+            vy = cv2.Sobel(vein_low, cv2.CV_32F, 0, 1, ksize=3)
+            dx_full = cv2.resize(vx * (14.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy_full = cv2.resize(vy * (14.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx_full).astype(np.float32), (y_grid + dy_full).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_ACID_MUTATION)
+            vein_col = pal[2].astype(np.float32) * 0.65 + pal[3].astype(np.float32) * 0.35
+            glow_low = np.clip((vein_low * np.sqrt(vein_low))[:, :, None] * vein_col[None, None, :], 0, 255).astype(np.uint8)
+            glow_full = cv2.resize(glow_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0 - min(0.22, 0.14 * eff), glow_full, min(0.85, 0.72 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_physarum_slime_network_custom: {e}")
+            return img_np
+
+    def apply_kelvin_helmholtz_billows_custom(self, img_np, t, intensity, sub_bass, turbulence, dna=None):
+        """Row 10.2: 開爾文-亥姆霍茲雙層剪切渦旋捲浪 (Kelvin-Helmholtz Shear Billow Roll-up)
+        模擬雙層反向平行剪切流在速度界面處湧現的貓眼狀渦旋捲浪 (Cat's-Eye Billows)
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('kelvin_helmholtz_billows', t, sub_bass, {'roughness': turbulence})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * sub_bass + 0.35 * turbulence), 0.05, 1.8))
+            geom = dna.get('geometry_mode', 0)
+            scale = dna.get('scale_factor', 1.0)
+
+            sw, sh = max(120, w // 4), max(68, h // 4)
+            ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            x_norm_s = (xs / float(sw)) * 2.0 - 1.0
+            y_norm_s = (ys / float(sh)) * 2.0 - 1.0
+            k_wave = (3.5 + 2.5 * scale) * np.pi
+            phase = t * (2.6 + 1.8 * sub_bass)
+
+            if geom == 1:
+                # 垂直雙層剪切捲浪
+                u_coord, v_coord = y_norm_s, x_norm_s
+            elif geom == 2:
+                # 同心圓環剪切捲浪
+                r_norm = np.hypot(x_norm_s, y_norm_s)
+                theta_norm = np.arctan2(y_norm_s, x_norm_s) / np.pi
+                u_coord, v_coord = theta_norm * 2.0, (r_norm - 0.55) * 2.2
+            else:
+                # 經典水平大氣雲層剪切捲浪 (3 條剪切帶)
+                u_coord = x_norm_s
+                v_coord = np.sin(y_norm_s * np.pi * 1.5)
+
+            envelope = np.exp(-(v_coord ** 2) / 0.18)
+            shear_u = np.tanh(v_coord * 4.5) * (28.0 * eff)
+            billow_v = np.sin(k_wave * u_coord - phase) * envelope * (34.0 * eff)
+            # 貓眼渦旋二次諧波捲曲 (Cat's-eye curl harmonic)
+            cat_eye_u = np.cos(k_wave * u_coord - phase + v_coord * 5.0) * envelope * (22.0 * eff)
+            cat_eye_v = -np.sin(2.0 * (k_wave * u_coord - phase)) * envelope * (14.0 * eff)
+
+            if geom == 1:
+                dx_s = billow_v + cat_eye_v
+                dy_s = shear_u + cat_eye_u
+            else:
+                dx_s = shear_u + cat_eye_u
+                dy_s = billow_v + cat_eye_v
+
+            dx = cv2.resize(dx_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            dy = cv2.resize(dy_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx).astype(np.float32), (y_grid + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            # 在剪切渦量峰值處注入流體波峰高光
+            vorticity_crest_s = np.clip(envelope * (0.5 + 0.5 * np.cos(k_wave * u_coord - phase)), 0.0, 1.0)
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+            crest_low = np.clip((vorticity_crest_s * vorticity_crest_s)[:, :, None] * pal[3].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            crest_full = cv2.resize(crest_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0, crest_full, min(0.65, 0.38 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.22)
+        except Exception as e:
+            logger.error(f"Error in apply_kelvin_helmholtz_billows_custom: {e}")
+            return img_np
+
+    def apply_rayleigh_taylor_plumes_custom(self, img_np, t, intensity, sub_bass, beat_energy, dna=None):
+        """Row 10.3: 瑞利-泰勒浮力蘑菇羽流不穩定性 (Rayleigh-Taylor Buoyancy Mushroom Plumes)
+        基於 Boussinesq 浮力近似，重低音驅動輕流體向上湧起蘑菇雲羽流，並在傘蓋邊緣形成雙反向旋轉渦對
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('rayleigh_taylor_plumes', t, beat_energy, {'sub_bass': sub_bass})
+            eff = float(np.clip(intensity * (0.65 + 0.6 * sub_bass + 0.4 * beat_energy), 0.05, 1.85))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            small_rgb = cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+            luma = (0.299 * small_rgb[:, :, 0] + 0.587 * small_rgb[:, :, 1] + 0.114 * small_rgb[:, :, 2]) / 255.0
+
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            xn = (x_low / float(sw)) * 2.0 - 1.0
+            yn = (y_low / float(sh)) * 2.0 - 1.0
+
+            # 多柱浮力蘑菇羽流場 (3~5 個上升羽流柱 + 傘蓋雙渦旋)
+            n_plumes = 3 if geom == 0 else (5 if geom == 1 else 4)
+            plume_freq = n_plumes * np.pi
+            phase_t = t * (1.8 + 1.2 * sub_bass)
+
+            if geom == 2:
+                # 中心向四周爆發的環狀超新星瑞利-泰勒羽流
+                ang = np.arctan2(yn, xn)
+                rad = np.hypot(xn, yn) + 1e-4
+                stem = np.sin(ang * (n_plumes * 2) + np.sin(rad * 6.0 - phase_t) * 0.8)
+                cap_env = np.exp(-((rad - (0.45 + 0.2 * np.sin(phase_t * 0.7))) ** 2) / 0.08)
+                u_low = (xn / rad) * stem * cap_env * (12.0 * eff) - (yn / rad) * np.cos(ang * (n_plumes * 2)) * cap_env * (8.0 * eff)
+                v_low = (yn / rad) * stem * cap_env * (12.0 * eff) + (xn / rad) * np.cos(ang * (n_plumes * 2)) * cap_env * (8.0 * eff)
+            else:
+                # 垂直浮力上升蘑菇雲羽流与傘蓋捲邊渦對
+                stem_wave = np.cos(xn * plume_freq + 0.35 * np.sin(yn * 4.0 + phase_t))
+                cap_front = np.sin(yn * 3.5 + phase_t)
+                cap_vortex = np.sin(xn * plume_freq) * np.cos(yn * 3.5 + phase_t)
+                buoyancy_v = -(luma - 0.45 + 0.55 * stem_wave * np.exp(-yn * yn * 0.9)) * (14.0 * eff)
+                cap_u = cap_vortex * (11.0 * eff) * (1.0 + 0.6 * beat_energy)
+                u_low = cap_u
+                v_low = buoyancy_v + cap_front * (4.5 * eff)
+
+            u_low = u_low.astype(np.float32)
+            v_low = v_low.astype(np.float32)
+            dx = cv2.resize(u_low * float(w / float(sw)), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy = cv2.resize(v_low * float(h / float(sh)), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx).astype(np.float32), (y_grid + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            # 蘑菇傘蓋前緣熱梯度輝光
+            grad_mag = np.hypot(cv2.Sobel(u_low, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(v_low, cv2.CV_32F, 0, 1, ksize=3))
+            grad_norm = np.clip(grad_mag / (np.max(grad_mag) + 1e-5), 0.0, 1.0)
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_ACID_MUTATION)
+            rim_low = np.clip((grad_norm * grad_norm)[:, :, None] * pal[2].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            rim_full = cv2.resize(rim_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0, rim_full, min(0.65, 0.45 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_rayleigh_taylor_plumes_custom: {e}")
+            return img_np
+
+    def apply_karman_vortex_street_custom(self, img_np, t, intensity, percussive, roughness, dna=None):
+        """Row 10.4: 卡門渦街交錯雙排剝離尾流 (von Kármán Alternating Vortex Street)
+        模擬流體繞過圓柱障礙物後，依卡門穩定性比 (h/a ≈ 0.281) 週期性剝離的交錯正負渦旋雙排陣列
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('karman_vortex_street', t, percussive, {'roughness': roughness})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * percussive + 0.35 * roughness), 0.05, 1.8))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            xn = x_low / float(sw)
+            yn = y_low / float(sh)
+
+            # 卡門渦街幾何參數：流向間距 a = 0.22，橫向雙排間距 h_sep = 0.281 * a ≈ 0.062
+            a_spacing = 0.22
+            h_sep = 0.068
+            shed_speed = t * (0.55 + 0.45 * percussive)
+            dx_low = np.zeros_like(x_low)
+            dy_low = np.zeros_like(y_low)
+            vort_field = np.zeros_like(x_low)
+
+            # 產生 8 顆交錯正負環量渦核 (4 對雙排渦街)
+            for k in range(8):
+                is_upper = (k % 2 == 0)
+                gamma_sign = 1.0 if is_upper else -1.0
+                stream_pos = ((k * 0.5 * a_spacing + shed_speed) % 1.1) - 0.05
+                cross_pos = 0.5 + (h_sep if is_upper else -h_sep) + 0.03 * math.sin(t * 3.0 + k)
+
+                if geom == 1:
+                    # 垂直上升渦街
+                    vx_c, vy_c = cross_pos * sw, (1.0 - stream_pos) * sh
+                elif geom == 2:
+                    # 對角斜向雙尾流渦街
+                    vx_c = stream_pos * sw
+                    vy_c = (stream_pos * 0.6 + 0.2 + (h_sep if is_upper else -h_sep)) * sh
+                else:
+                    # 水平橫向卡門渦街
+                    vx_c, vy_c = stream_pos * sw, cross_pos * sh
+
+                rx = x_low - vx_c
+                ry = y_low - vy_c
+                r2 = rx * rx + ry * ry
+                core_r = max(5.0, min(sw, sh) * (0.11 + 0.03 * eff))
+                dist = np.sqrt(r2) + 1.0
+                strength = gamma_sign * (18.0 * eff) * np.exp(-r2 / (2.0 * core_r * core_r))
+
+                dx_low += (-ry / dist) * strength
+                dy_low += (rx / dist) * strength
+                vort_field += strength / (18.0 * eff + 1e-5)
+
+            dx = cv2.resize(dx_low * (w / float(sw)), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy = cv2.resize(dy_low * (h / float(sh)), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx).astype(np.float32), (y_grid + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            # 繪製正負渦度等高線輝光 (正渦旋與負渦旋呈現互補色調)
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+            pos_glow = np.clip(vort_field, 0.0, 1.0)[:, :, None] * pal[3].astype(np.float32)[None, None, :]
+            neg_glow = np.clip(-vort_field, 0.0, 1.0)[:, :, None] * pal[1].astype(np.float32)[None, None, :]
+            glow_low = np.clip(pos_glow + neg_glow, 0, 255).astype(np.uint8)
+            glow_full = cv2.resize(glow_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0, glow_full, min(0.65, 0.36 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.22)
+        except Exception as e:
+            logger.error(f"Error in apply_karman_vortex_street_custom: {e}")
+            return img_np
+
+    def apply_particle_lenia_life_custom(self, img_np, t, intensity, harmonic, ethereal, dna=None):
+        """Row 10.5: 粒子萊尼亞連續核自組織人工生命群落 (Particle Lenia Continuous Artificial Life)
+        基於 Chan (2019) 與 Mordvintsev et al. 連續環狀卷積核 K(r) 與高斯生長函數 G(U)，湧現有機生命體分裂與游動
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('particle_lenia_life', t, ethereal, {'harmonic': harmonic})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * harmonic + 0.4 * ethereal), 0.05, 1.75))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            small_gray = cv2.cvtColor(cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+
+            if not hasattr(self, '_lenia_field') or self._lenia_field.shape != (sh, sw):
+                self._lenia_field = small_gray.copy()
+
+            # 注入當前影像結構與游動生命核種子
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            seed_wave = 0.5 + 0.5 * np.sin(x_low * 0.18 + t * 2.4) * np.cos(y_low * 0.18 - t * 2.1)
+            field = np.clip(self._lenia_field * 0.72 + small_gray * 0.18 + seed_wave * 0.10, 0.0, 1.0)
+
+            # 利用雙高斯差分近似環狀勢能核 K(r) = exp(-((r - r0)/sigma)^2)
+            g_outer = cv2.GaussianBlur(field, (0, 0), sigmaX=3.2 + (0.8 if geom == 1 else 0.0))
+            g_inner = cv2.GaussianBlur(field, (0, 0), sigmaX=1.2)
+            u_potential = np.clip(g_outer * 1.65 - g_inner * 0.65, 0.0, 1.2)
+
+            # Lenia 連續生長函數 G(U) = 2 * exp(-((U - mu)/sigma_g)^2) - 1
+            mu = 0.32 + 0.08 * math.sin(t * 1.5 + harmonic * 2.0)
+            sigma_g = 0.11 + 0.03 * ethereal
+            growth = 2.0 * np.exp(-((u_potential - mu) ** 2) / (2.0 * sigma_g * sigma_g)) - 1.0
+
+            field = np.clip(field + 0.28 * growth, 0.0, 1.0)
+            self._lenia_field = field
+
+            # 計算有機細胞膜法線與透鏡折射
+            nx = cv2.Sobel(field, cv2.CV_32F, 1, 0, ksize=3)
+            ny = cv2.Sobel(field, cv2.CV_32F, 0, 1, ksize=3)
+            dx_full = cv2.resize(nx * float(18.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy_full = cv2.resize(ny * float(18.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx_full).astype(np.float32), (y_grid + dy_full).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            membrane_s = np.clip(np.hypot(nx, ny), 0.0, 1.0)
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_ACID_MUTATION)
+            cell_low = np.clip(field[:, :, None] * pal[2].astype(np.float32) * 0.45 + membrane_s[:, :, None] * pal[3].astype(np.float32) * 0.85, 0, 255).astype(np.uint8)
+            cell_full = cv2.resize(cell_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0 - min(0.20, 0.12 * eff), cell_full, min(0.75, 0.55 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_particle_lenia_life_custom: {e}")
+            return img_np
+
+    def apply_boids_flocking_murmuration_custom(self, img_np, t, intensity, stereo_width, percussive, dna=None):
+        """Row 10.6: 掠食者-獵物三維群聚椋鳥流體風暴 (Predator-Prey Boids Murmuration Swarm)
+        基於 Craig Reynolds 群聚三定律與重拍掠食者排斥激波，驅動 512 顆向量化粒子形成流體風暴軌跡與尾流畸變
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('boids_flocking_murmuration', t, percussive, {'stereo_width': stereo_width})
+            eff = float(np.clip(intensity * (0.65 + 0.45 * stereo_width + 0.45 * percussive), 0.05, 1.8))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            if not hasattr(self, '_boids_state') or self._boids_state['shape'] != (sh, sw):
+                b_rng = np.random.RandomState(108)
+                n_boids = 8192
+                bx = b_rng.uniform(0, sw, n_boids).astype(np.float32)
+                by = b_rng.uniform(0, sh, n_boids).astype(np.float32)
+                bvx = b_rng.uniform(-2.0, 2.0, n_boids).astype(np.float32)
+                bvy = b_rng.uniform(-2.0, 2.0, n_boids).astype(np.float32)
+                self._boids_state = {'shape': (sh, sw), 'x': bx, 'y': by, 'vx': bvx, 'vy': bvy}
+
+            st = self._boids_state
+            bx, by, bvx, bvy = st['x'], st['y'], st['vx'], st['vy']
+
+            # 雙群聚吸引中心 + 掠食者排斥中心
+            c1_x = sw * (0.5 + 0.28 * math.cos(t * 1.4))
+            c1_y = sh * (0.5 + 0.25 * math.sin(t * 1.9))
+            pred_x = sw * (0.5 + 0.32 * math.sin(t * 2.7))
+            pred_y = sh * (0.5 + 0.30 * math.cos(t * 2.1))
+
+            # 凝聚力 (Cohesion) + 旋流對齊 (Swirl Alignment) + 掠食者排斥 (Predator Avoidance)
+            dx_c = c1_x - bx
+            dy_c = c1_y - by
+            dist_c = np.hypot(dx_c, dy_c) + 1.0
+
+            dx_p = bx - pred_x
+            dy_p = by - pred_y
+            dist_p = np.hypot(dx_p, dy_p) + 1.0
+            repulse_mask = np.exp(-(dist_p ** 2) / (2.0 * (min(sw, sh) * 0.25) ** 2)) * (2.5 + 3.5 * percussive)
+
+            if geom == 1:
+                # 雙螺旋分裂群聚
+                swirl_x = -dy_c / dist_c
+                swirl_y = dx_c / dist_c
+            else:
+                swirl_x = -dy_c / dist_c * 0.7 + np.cos(by * 0.12 + t * 3.0) * 0.5
+                swirl_y = dx_c / dist_c * 0.7 + np.sin(bx * 0.12 - t * 3.0) * 0.5
+
+            bvx = bvx * 0.86 + (dx_c / dist_c) * 0.55 + swirl_x * (1.2 + stereo_width) + (dx_p / dist_p) * repulse_mask
+            bvy = bvy * 0.86 + (dy_c / dist_c) * 0.55 + swirl_y * (1.2 + stereo_width) + (dy_p / dist_p) * repulse_mask
+
+            spd = np.hypot(bvx, bvy) + 1e-4
+            max_spd = 3.2 + 2.2 * eff
+            bvx = (bvx / spd) * np.minimum(spd, max_spd)
+            bvy = (bvy / spd) * np.minimum(spd, max_spd)
+
+            bx = (bx + bvx) % sw
+            by = (by + bvy) % sh
+            st['x'], st['y'], st['vx'], st['vy'] = bx, by, bvx, bvy
+
+            # 累積群聚密度與速度尾流場
+            flock_density = np.zeros((sh, sw), dtype=np.float32)
+            wake_u = np.zeros((sh, sw), dtype=np.float32)
+            wake_v = np.zeros((sh, sw), dtype=np.float32)
+            ix = bx.astype(np.int32)
+            iy = by.astype(np.int32)
+            np.add.at(flock_density, (iy, ix), 0.15)
+            np.add.at(wake_u, (iy, ix), bvx * 0.15)
+            np.add.at(wake_v, (iy, ix), bvy * 0.15)
+
+            flock_smooth = cv2.GaussianBlur(flock_density, (5, 5), 1.2)
+            wake_u_full = cv2.resize(cv2.GaussianBlur(wake_u, (7, 7), 1.6) * (6.5 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+            wake_v_full = cv2.resize(cv2.GaussianBlur(wake_v, (7, 7), 1.6) * (6.5 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + wake_u_full).astype(np.float32), (y_grid + wake_v_full).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+            swarm_low = np.clip(np.clip(flock_smooth * 0.85, 0.0, 1.5)[:, :, None] * pal[3].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            swarm_full = cv2.resize(swarm_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            # 1:1 全解析度針尖群聚點雲直接投射
+            fx_1to1 = np.clip((bx * (w / float(sw))).astype(np.int32), 0, w - 1)
+            fy_1to1 = np.clip((by * (h / float(sh))).astype(np.int32), 0, h - 1)
+            swarm_full[fy_1to1, fx_1to1] = np.clip(pal[3].astype(np.float32) * 1.15, 0, 255).astype(np.uint8)
+            out = cv2.addWeighted(warped, 1.0, swarm_full, min(0.75, 0.55 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.22)
+        except Exception as e:
+            logger.error(f"Error in apply_boids_flocking_murmuration_custom: {e}")
+            return img_np
+
+    def apply_aizawa_attractor_stream_custom(self, img_np, t, intensity, stereo_width, harmonic, dna=None):
+        """Row 10.7: 多重奇異吸引子相空間粒子流帶 (Aizawa-Thomas Strange Attractor Particle Stream)
+        在 3D 相空間對 16,384 顆粒子同步積分 Aizawa 與 Thomas 奇異吸引子微分方程，並投影為 1:1 立體發光點雲與相空間平流場
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('aizawa_attractor_stream', t, stereo_width, {'harmonic': harmonic})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * stereo_width + 0.4 * harmonic), 0.05, 1.8))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            if not hasattr(self, '_aizawa_pts') or len(self._aizawa_pts['x']) != 16384:
+                a_rng = np.random.RandomState(77)
+                n_pts = 16384
+                theta_p = a_rng.uniform(0, 2.0 * np.pi, n_pts).astype(np.float32)
+                phi_p = a_rng.uniform(-1.0, 1.0, n_pts).astype(np.float32)
+                px = (0.6 * np.cos(theta_p)).astype(np.float32)
+                py = (0.6 * np.sin(theta_p)).astype(np.float32)
+                pz = phi_p.astype(np.float32)
+                self._aizawa_pts = {'x': px, 'y': py, 'z': pz}
+
+            px, py, pz = self._aizawa_pts['x'], self._aizawa_pts['y'], self._aizawa_pts['z']
+            dt_step = 0.018
+
+            if geom == 1:
+                # Thomas 循環對稱奇異吸引子 (dx/dt = sin(y) - b*x)
+                b_thom = 0.19
+                for _ in range(2):
+                    dx = np.sin(py * 2.2) - b_thom * px
+                    dy = np.sin(pz * 2.2) - b_thom * py
+                    dz = np.sin(px * 2.2) - b_thom * pz
+                    px = np.clip(px + dx * dt_step * 4.0, -2.2, 2.2)
+                    py = np.clip(py + dy * dt_step * 4.0, -2.2, 2.2)
+                    pz = np.clip(pz + dz * dt_step * 4.0, -2.2, 2.2)
+            else:
+                # Aizawa 環面螺旋奇異吸引子
+                a_p, b_p, c_p, d_p, e_p, f_p = 0.95, 0.7, 0.6, 3.5, 0.25, 0.1
+                for _ in range(2):
+                    r2 = px * px + py * py
+                    dx = (pz - b_p) * px - d_p * py
+                    dy = d_p * px + (pz - b_p) * py
+                    dz = c_p + a_p * pz - (pz ** 3) / 3.0 - r2 * (1.0 + e_p * pz) + f_p * pz * (px ** 3)
+                    px = px + dx * dt_step
+                    py = py + dy * dt_step
+                    pz = pz + dz * dt_step
+
+            # 防止逃逸粒子重置
+            escaped = (px * px + py * py + pz * pz) > 9.0
+            if np.any(escaped):
+                px[escaped] *= 0.25
+                py[escaped] *= 0.25
+                pz[escaped] = 0.1
+            self._aizawa_pts['x'], self._aizawa_pts['y'], self._aizawa_pts['z'] = px, py, pz
+
+            # 3D 隨音場寬度與時間旋轉投影至 2D 畫面
+            rot_y = t * 0.75 + stereo_width * 1.5
+            cos_y, sin_y = math.cos(rot_y), math.sin(rot_y)
+            proj_x = px * cos_y + pz * sin_y
+            proj_y = py
+            proj_z = -px * sin_y + pz * cos_y
+
+            gx = np.clip(((proj_x * 0.36 + 0.5) * sw).astype(np.int32), 0, sw - 1)
+            gy = np.clip(((proj_y * 0.36 + 0.5) * sh).astype(np.int32), 0, sh - 1)
+            depth_w = np.clip(1.2 + proj_z * 0.5, 0.3, 2.2).astype(np.float32) * 0.10
+
+            stream_map = np.zeros((sh, sw), dtype=np.float32)
+            np.add.at(stream_map, (gy, gx), depth_w)
+            stream_blur = cv2.GaussianBlur(stream_map, (5, 5), 1.3)
+
+            # 相空間吸引子旋度平流位移場
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            xn = (x_low / float(sw) - 0.5) * 2.5
+            yn = (y_low / float(sh) - 0.5) * 2.5
+            zn = np.sin((xn * xn + yn * yn) * 2.0 - t * 2.0)
+            flow_u = ((zn - 0.7) * xn - 2.2 * yn) * (5.5 * eff)
+            flow_v = (2.2 * xn + (zn - 0.7) * yn) * (5.5 * eff)
+
+            dx_full = cv2.resize(flow_u, (w, h), interpolation=cv2.INTER_LINEAR)
+            dy_full = cv2.resize(flow_v, (w, h), interpolation=cv2.INTER_LINEAR)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx_full).astype(np.float32), (y_grid + dy_full).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+            ribbon_low = np.clip(np.clip(stream_blur, 0.0, 2.0)[:, :, None] * pal[3].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            ribbon_full = cv2.resize(ribbon_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            # 1:1 全解析度 16,384 顆奇異吸引子針尖點雲直接投射
+            ax_1to1 = np.clip(((proj_x * 0.36 + 0.5) * w).astype(np.int32), 0, w - 1)
+            ay_1to1 = np.clip(((proj_y * 0.36 + 0.5) * h).astype(np.int32), 0, h - 1)
+            ribbon_full[ay_1to1, ax_1to1] = np.clip(pal[3].astype(np.float32) * 1.25, 0, 255).astype(np.uint8)
+            out = cv2.addWeighted(warped, 1.0, ribbon_full, min(0.80, 0.62 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_aizawa_attractor_stream_custom: {e}")
+            return img_np
+
+    def apply_leapfrog_vortex_rings_custom(self, img_np, t, intensity, sub_bass, beat_energy, dna=None):
+        """Row 10.8: 雙渦環追越互穿與煙圈重聯對撞 (Leapfrogging Vortex Ring Reconnection)
+        基於 SIGGRAPH 2025/2026 雙同軸渦環互誘導模型，後環收縮加速穿過前環中心，產生煙圈剪切與雙極折射
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('leapfrog_vortex_rings', t, beat_energy, {'sub_bass': sub_bass})
+            eff = float(np.clip(intensity * (0.65 + 0.6 * sub_bass + 0.4 * beat_energy), 0.05, 1.85))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(120, w // 4), max(68, h // 4)
+            ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            x_norm_s = (xs / float(sw)) * 2.0 - 1.0
+            y_norm_s = (ys / float(sh)) * 2.0 - 1.0
+            aspect = float(w) / max(1.0, float(h))
+            xa = x_norm_s * aspect
+            ya = y_norm_s
+
+            # 雙同軸渦環互穿週期運動：Ring 1 與 Ring 2 半徑與軸向位置交替追越
+            omega = t * (2.8 + 1.5 * sub_bass)
+            r1 = 0.42 + 0.16 * math.sin(omega)
+            r2 = 0.42 - 0.16 * math.sin(omega)
+            shift_1 = 0.18 * math.cos(omega)
+            shift_2 = -0.18 * math.cos(omega)
+
+            if geom == 1:
+                # 左右水平對撞雙渦環
+                d1 = np.abs(np.hypot(xa - shift_1 * 1.6, ya) - r1)
+                d2 = np.abs(np.hypot(xa - shift_2 * 1.6, ya) - r2)
+            else:
+                # 同心軸向追越互穿雙渦環
+                d1 = np.abs(np.hypot(xa, ya - shift_1 * 0.6) - r1)
+                d2 = np.abs(np.hypot(xa, ya - shift_2 * 0.6) - r2)
+
+            sigma_r = 0.075 + 0.025 * beat_energy
+            ring_field_1_s = np.exp(-(d1 * d1) / (2.0 * sigma_r * sigma_r))
+            ring_field_2_s = np.exp(-(d2 * d2) / (2.0 * sigma_r * sigma_r))
+
+            # 渦環切向旋轉與徑向互穿誘導位移場
+            ang = np.arctan2(ya, xa)
+            tang_disp = (ring_field_1_s - 0.7 * ring_field_2_s) * (28.0 * eff)
+            rad_disp = (ring_field_1_s * math.cos(omega) - ring_field_2_s * math.cos(omega)) * (22.0 * eff)
+
+            dx_s = (-np.sin(ang) * tang_disp + np.cos(ang) * rad_disp)
+            dy_s = (np.cos(ang) * tang_disp + np.sin(ang) * rad_disp)
+
+            dx = cv2.resize(dx_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            dy = cv2.resize(dy_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx).astype(np.float32), (y_grid + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_ACID_MUTATION)
+            smoke_low = np.clip(ring_field_1_s[:, :, None] * pal[2].astype(np.float32) + ring_field_2_s[:, :, None] * pal[3].astype(np.float32), 0, 255).astype(np.uint8)
+            smoke_full = cv2.resize(smoke_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0, smoke_full, min(0.68, 0.42 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_leapfrog_vortex_rings_custom: {e}")
+            return img_np
+
+    def apply_acoustic_cavitation_bubbles_custom(self, img_np, t, intensity, sub_bass, percussive, dna=None):
+        """Row 10.9: 聲致空化微氣泡崩塌與聲致發光激波 (Acoustic Cavitation Micro-Bubble Implosion)
+        模擬 Rayleigh-Plesset 方程下重低音聲壓驅動微氣泡群膨脹、絕熱塌縮與聲致發光 (Sonoluminescence) 球面透鏡激波
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('acoustic_cavitation_bubbles', t, sub_bass, {'percussive': percussive})
+            eff = float(np.clip(intensity * (0.65 + 0.55 * sub_bass + 0.4 * percussive), 0.05, 1.85))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(120, w // 4), max(68, h // 4)
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            dx_low = np.zeros_like(x_low)
+            dy_low = np.zeros_like(y_low)
+            rim_low = np.zeros_like(x_low)
+
+            n_bubbles = 10 if geom == 0 else (14 if geom == 1 else 8)
+            min_dim = float(min(sw, sh))
+
+            for i in range(n_bubbles):
+                # 確定性偽隨機氣泡中心與相位
+                phase_i = t * (2.2 + (i % 3) * 0.45) + i * 1.73
+                bx = (0.15 + 0.70 * ((math.sin(i * 12.9898 + 4.1414) * 43758.5453) % 1.0)) * sw
+                by = (0.15 + 0.70 * ((math.cos(i * 78.233 + 1.618) * 23421.631) % 1.0) - (0.08 * (phase_i % 3.0))) * sh
+                by = by % sh
+
+                # Rayleigh-Plesset 膨脹-急速塌縮非對稱週期曲線
+                cycle = phase_i % (2.0 * math.pi)
+                norm_c = cycle / (2.0 * math.pi)
+                if norm_c < 0.78:
+                    r_frac = math.sin((norm_c / 0.78) * math.pi * 0.85)
+                    is_imploding = 0.0
+                else:
+                    # 急速絕熱塌縮並釋放激波環
+                    r_frac = max(0.08, (1.0 - norm_c) / 0.22)
+                    is_imploding = 1.0
+
+                rad_b = max(4.0, min_dim * (0.06 + 0.11 * r_frac * (0.8 + 0.5 * sub_bass)))
+                rx = x_low - bx
+                ry = y_low - by
+                dist = np.hypot(rx, ry) + 1e-4
+
+                # 氣泡內部球面菲涅耳折射 + 外部塌縮激波環
+                inside = (dist < rad_b).astype(np.float32)
+                r_ratio = np.clip(dist / rad_b, 0.0, 1.0)
+                lens_pull = inside * np.sin(r_ratio * math.pi) * (9.5 * eff)
+                shock_ring = is_imploding * np.exp(-((dist - rad_b * 1.45) ** 2) / (2.0 * 3.5 ** 2)) * (14.0 * eff)
+
+                dx_low += (rx / dist) * (lens_pull + shock_ring)
+                dy_low += (ry / dist) * (lens_pull + shock_ring)
+                # 氣泡半月板邊緣高光與聲致發光核心閃光
+                meniscus = np.exp(-((dist - rad_b * 0.92) ** 2) / 3.2)
+                sono_flash = is_imploding * np.exp(-(dist * dist) / (2.0 * 2.8 ** 2)) * 1.6
+                rim_low += meniscus + sono_flash
+
+            dx = cv2.resize(dx_low * (w / float(sw)), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy = cv2.resize(dy_low * (h / float(sh)), (w, h), interpolation=cv2.INTER_LINEAR)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx).astype(np.float32), (y_grid + dy).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_INDUSTRIAL_MONOLITH)
+            bubble_low = np.clip(np.clip(rim_low, 0.0, 1.8)[:, :, None] * pal[3].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            bubble_full = cv2.resize(bubble_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0, bubble_full, min(0.72, 0.52 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.22)
+        except Exception as e:
+            logger.error(f"Error in apply_acoustic_cavitation_bubbles_custom: {e}")
+            return img_np
+
+    def apply_ballistic_laser_shrapnel_custom(self, img_np, t, intensity, percussive, beat_energy, dna=None):
+        """Row 10.10: 超高速硬核彈道幾何碎裂與雷射曳光破片 (Ballistic Geometric Shrapnel & Laser Tracer)
+        專為 Hard Techno / Industrial 設計的零黏滯高對比彈道多邊形碎裂位移場與雷射準星曳光軌跡
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('ballistic_laser_shrapnel', t, beat_energy, {'percussive': percussive})
+            eff = float(np.clip(intensity * (0.7 + 0.55 * percussive + 0.45 * beat_energy), 0.05, 1.85))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(120, w // 4), max(68, h // 4)
+            ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            x_norm_s = (xs / float(sw)) * 2.0 - 1.0
+            y_norm_s = (ys / float(sh)) * 2.0 - 1.0
+            ang = np.arctan2(y_norm_s, x_norm_s)
+            rad = np.hypot(x_norm_s, y_norm_s) + 1e-4
+
+            # 將空間切分為銳角彈道扇區與距離階梯破片 (Angular Ballistic Shards)
+            n_sectors = 12 if geom == 0 else (18 if geom == 1 else 8)
+            sector_id = np.floor(((ang + np.pi) / (2.0 * np.pi)) * n_sectors)
+            ring_id = np.floor(rad * 6.0)
+            shard_hash = np.sin(sector_id * 17.3 + ring_id * 31.7 + math.floor(t * 8.0) * 5.1)
+
+            # 破片沿彈道切線與徑向高速爆裂錯位
+            burst_amp = (18.0 + 24.0 * beat_energy) * eff
+            dx_s = (np.cos(ang + shard_hash * 0.4) * shard_hash * burst_amp).astype(np.float32)
+            dy_s = (np.sin(ang + shard_hash * 0.4) * shard_hash * burst_amp).astype(np.float32)
+            dx = cv2.resize(dx_s, (w, h), interpolation=cv2.INTER_NEAREST)
+            dy = cv2.resize(dy_s, (w, h), interpolation=cv2.INTER_NEAREST)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx).astype(np.float32), (y_grid + dy).astype(np.float32), cv2.INTER_NEAREST, borderMode=cv2.BORDER_REFLECT)
+
+            # 繪製高對比雷射曳光破片與十字靶標節點
+            overlay = warped.copy()
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_BRUTALIST_HIGH_KEY)
+            laser_col = tuple(int(c) for c in pal[3])
+            shard_col = tuple(int(c) for c in pal[2])
+
+            cx, cy = w * 0.5, h * 0.5
+            max_r = min(w, h) * 0.48
+            n_tracers = int(14 + 12 * eff)
+            for i in range(n_tracers):
+                theta_i = (i * math.tau / n_tracers) + math.sin(t * 3.5 + i * 2.1) * 0.22
+                r_inner = max_r * (0.12 + 0.55 * ((t * 2.8 + i * 0.19) % 1.0))
+                r_outer = r_inner + max_r * (0.14 + 0.12 * beat_energy)
+                x1, y1 = int(cx + math.cos(theta_i) * r_inner), int(cy + math.sin(theta_i) * r_inner)
+                x2, y2 = int(cx + math.cos(theta_i) * r_outer), int(cy + math.sin(theta_i) * r_outer)
+                cv2.line(overlay, (x1, y1), (x2, y2), laser_col, 2, lineType=cv2.LINE_AA)
+
+                # 在曳光前端繪製銳角金屬破片與十字準星
+                arm = max(4, int(min(w, h) * 0.014 * eff))
+                if i % 2 == 0:
+                    cv2.line(overlay, (x2 - arm, y2), (x2 + arm, y2), shard_col, 1, lineType=cv2.LINE_AA)
+                    cv2.line(overlay, (x2, y2 - arm), (x2, y2 + arm), shard_col, 1, lineType=cv2.LINE_AA)
+                else:
+                    pts = np.array([[
+                        [x2 + int(math.cos(theta_i) * arm * 1.8), y2 + int(math.sin(theta_i) * arm * 1.8)],
+                        [x2 + int(math.cos(theta_i + 2.2) * arm), y2 + int(math.sin(theta_i + 2.2) * arm)],
+                        [x2 + int(math.cos(theta_i - 2.2) * arm), y2 + int(math.sin(theta_i - 2.2) * arm)]
+                    ]], dtype=np.int32)
+                    cv2.fillPoly(overlay, pts, shard_col, lineType=cv2.LINE_AA)
+
+            out = cv2.addWeighted(warped, 1.0 - min(0.75, 0.55 * eff), overlay, min(0.75, 0.55 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.25)
+        except Exception as e:
+            logger.error(f"Error in apply_ballistic_laser_shrapnel_custom: {e}")
+            return img_np
+
+    def apply_marangoni_tears_flow_custom(self, img_np, t, intensity, ethereal, chord_brightness, dna=None):
+        """Row 10.11: 馬蘭戈尼表面張力梯度酒淚液膜對流 (Marangoni Surface-Tension Tears Convection)
+        模擬液膜在表面張力梯度 (∇γ) 與重力競爭下形成的「酒淚 (Tears of Wine)」毛細隆起脊、液滴垂流與透鏡焦散高光
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('marangoni_tears_flow', t, ethereal, {'chord_brightness': chord_brightness})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * ethereal + 0.35 * chord_brightness), 0.05, 1.75))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(96, w // 4), max(54, h // 4)
+            small_gray = cv2.cvtColor(cv2.resize(img_np, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            xn = x_low / float(sw)
+            yn = y_low / float(sh)
+
+            # 构造表面張力毛細溪流與液滴前緣厚度場 h_film(x, y, t)
+            rivulet_freq = (14.0 if geom == 0 else (20.0 if geom == 1 else 10.0)) * np.pi
+            wobble = 0.25 * np.sin(yn * 10.0 - t * 1.8) + small_gray * 0.4
+            rivulets = np.power(0.5 + 0.5 * np.cos(xn * rivulet_freq + wobble * 3.0), 3.0)
+
+            # 沿溪流向下滑落的酒淚液滴串 (Falling Tear Beads)
+            tear_phase = (yn * 4.5 - t * (0.65 + 0.4 * ethereal) + np.sin(xn * rivulet_freq) * 0.25) % 1.0
+            tear_beads = np.exp(-((tear_phase - 0.5) ** 2) / 0.025) * rivulets
+            h_film = np.clip(rivulets * 0.55 + tear_beads * 0.85, 0.0, 1.5)
+            h_film = cv2.GaussianBlur(h_film, (5, 5), 1.0)
+
+            # 根據液膜厚度法線計算 Snell 折射位移與菲涅耳鏡面高光
+            nx = cv2.Sobel(h_film, cv2.CV_32F, 1, 0, ksize=3)
+            ny = cv2.Sobel(h_film, cv2.CV_32F, 0, 1, ksize=3)
+            dx_full = cv2.resize(-nx * float(22.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy_full = cv2.resize(-ny * float(22.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx_full).astype(np.float32), (y_grid + dy_full).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            # 液滴半月板焦散高光 (Meniscus Specular Caustics)
+            spec_low = np.power(np.clip(-nx * 0.6 - ny * 0.8, 0.0, 1.5), 2.4)
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_THERMAL_CORE)
+            caustic_low = np.clip(spec_low[:, :, None] * pal[3].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            caustic_full = cv2.resize(caustic_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0, caustic_full, min(0.75, 0.58 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.20)
+        except Exception as e:
+            logger.error(f"Error in apply_marangoni_tears_flow_custom: {e}")
+            return img_np
+
+    def apply_chladni_sand_aggregation_custom(self, img_np, t, intensity, percussive, harmonic, dna=None):
+        """Row 10.12: 克拉尼共振板沙粒節線量子吸附聚落 (Chladni Nodal Sand-Particle Aggregation)
+        驅動 4,096 顆向量化共振沙粒沿克拉尼駐波勢能負梯度 (-∇C²) 滑向零振幅節線，形成精密聲學幾何沙脊
+        """
+        if intensity < 0.01 or cv2 is None:
+            return img_np
+        try:
+            h, w = img_np.shape[:2]
+            dna = dna or FXPolymorphicMutationEngine.generate_invocation_dna('chladni_sand_aggregation', t, percussive, {'harmonic': harmonic})
+            eff = float(np.clip(intensity * (0.65 + 0.5 * percussive + 0.4 * harmonic), 0.05, 1.8))
+            geom = dna.get('geometry_mode', 0)
+
+            sw, sh = max(120, w // 4), max(68, h // 4)
+            if not hasattr(self, '_chladni_sand') or self._chladni_sand['shape'] != (sh, sw):
+                s_rng = np.random.RandomState(314)
+                n_sand = 4096
+                sx = s_rng.uniform(0.0, 1.0, n_sand).astype(np.float32)
+                sy = s_rng.uniform(0.0, 1.0, n_sand).astype(np.float32)
+                self._chladni_sand = {'shape': (sh, sw), 'x': sx, 'y': sy}
+
+            sx, sy = self._chladni_sand['x'], self._chladni_sand['y']
+
+            # 根據和弦諧波與幾何模式動態選擇克拉尼駐波模態 (n, m)
+            mode_pairs = [(2, 5), (3, 7), (4, 9), (3, 5), (5, 8)]
+            pair_idx = (int(t * 0.5 + harmonic * 4.0) + geom) % len(mode_pairs)
+            n_m, m_m = mode_pairs[pair_idx]
+            a_coef = 1.0
+            b_coef = -1.0 if (geom % 2 == 0) else 1.0
+
+            # 計算沙粒處的克拉尼波函數 C(x, y) 與梯度 ∇(C²)，使沙粒向節線 C=0 聚攏
+            for _ in range(2):
+                c_val = a_coef * np.cos(n_m * np.pi * sx) * np.cos(m_m * np.pi * sy) + b_coef * np.cos(m_m * np.pi * sx) * np.cos(n_m * np.pi * sy)
+                dc_dx = -np.pi * (a_coef * n_m * np.sin(n_m * np.pi * sx) * np.cos(m_m * np.pi * sy) + b_coef * m_m * np.sin(m_m * np.pi * sx) * np.cos(n_m * np.pi * sy))
+                dc_dy = -np.pi * (a_coef * m_m * np.cos(n_m * np.pi * sx) * np.sin(m_m * np.pi * sy) + b_coef * n_m * np.cos(m_m * np.pi * sx) * np.sin(n_m * np.pi * sy))
+
+                # 重拍時注入高頻聲學抖動，其餘時間沿 -c_val * dc 滑入節線
+                jitter_x = np.sin(sx * 37.0 + t * 19.0) * (0.008 * percussive)
+                jitter_y = np.cos(sy * 41.0 - t * 17.0) * (0.008 * percussive)
+                sx = (sx - 0.012 * c_val * dc_dx + jitter_x) % 1.0
+                sy = (sy - 0.012 * c_val * dc_dy + jitter_y) % 1.0
+
+            self._chladni_sand['x'], self._chladni_sand['y'] = sx, sy
+
+            # 累積沙粒密度與歐拉駐波節線場
+            sand_grid = np.zeros((sh, sw), dtype=np.float32)
+            ix = np.clip((sx * sw).astype(np.int32), 0, sw - 1)
+            iy = np.clip((sy * sh).astype(np.int32), 0, sh - 1)
+            np.add.at(sand_grid, (iy, ix), 1.0)
+
+            y_low, x_low = np.mgrid[0:sh, 0:sw].astype(np.float32)
+            ux, uy = x_low / float(sw), y_low / float(sh)
+            c_grid = a_coef * np.cos(n_m * np.pi * ux) * np.cos(m_m * np.pi * uy) + b_coef * np.cos(m_m * np.pi * ux) * np.cos(n_m * np.pi * uy)
+            nodal_ridge = np.exp(-(c_grid * c_grid) * 18.0)
+
+            combined_sand = np.clip(cv2.GaussianBlur(sand_grid, (3, 3), 0.7) * 0.55 + nodal_ridge * 0.65, 0.0, 1.8)
+
+            # 駐波振動引起的底層微幅折射
+            gx = cv2.Sobel(c_grid, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(c_grid, cv2.CV_32F, 0, 1, ksize=3)
+            dx_full = cv2.resize(gx * (10.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+            dy_full = cv2.resize(gy * (10.0 * eff), (w, h), interpolation=cv2.INTER_LINEAR)
+
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
+            warped = cv2.remap(img_np, (x_grid + dx_full).astype(np.float32), (y_grid + dy_full).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+            pal = dna.get('palette', FXPolymorphicMutationEngine.ACES_THERMAL_CORE)
+            sand_low = np.clip(combined_sand[:, :, None] * pal[3].astype(np.float32)[None, None, :], 0, 255).astype(np.uint8)
+            sand_full = cv2.resize(sand_low, (w, h), interpolation=cv2.INTER_LINEAR)
+            out = cv2.addWeighted(warped, 1.0 - min(0.20, 0.12 * eff), sand_full, min(0.75, 0.58 * eff), 0)
+            return FXPolymorphicMutationEngine.apply_color_polarization(out, dna, eff * 0.22)
+        except Exception as e:
+            logger.error(f"Error in apply_chladni_sand_aggregation_custom: {e}")
+            return img_np
+
 
 
 def apply_advanced_transition(pil_a, pil_b, progress, trans_type='displacement', intensity=0.5, is_beat=False, beat_energy=0.0, wipe_pattern='diagonal_tl_br', chord_color_hex='#0a0a0c', **kwargs):
@@ -7378,7 +9267,7 @@ def apply_advanced_transition(pil_a, pil_b, progress, trans_type='displacement',
     try:
         if trans_type == 'displacement':
             # 1. Displacement (liquid warp)
-            y_grid, x_grid = np.mgrid[0:h, 0:w].astype(np.float32)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
             
             wave_len = w * 0.15
             wave_amp = intensity * 40.0
@@ -7427,7 +9316,7 @@ def apply_advanced_transition(pil_a, pil_b, progress, trans_type='displacement',
             
         elif trans_type == 'luma_wipe':
             # 3. Luma Matte Wipe with patterns
-            y_grid, x_grid = np.mgrid[0:h, 0:w].astype(np.float32)
+            x_grid, y_grid, _, _ = self.get_coordinate_grid(h, w)
             
             if wipe_pattern == 'diagonal_tr_bl':
                 matte = (((w - 1.0 - x_grid) / max(w, 1) + y_grid / max(h, 1)) / 2.0 * 255.0)
@@ -7536,17 +9425,20 @@ def apply_advanced_transition(pil_a, pil_b, progress, trans_type='displacement',
 
 class SongProceduralFluidEngine:
     """
-    歌曲專屬 16-Gene Visual DNA 程序化流體與超弦粒子保底演算法 (AetherDNA™ v3.0)
+    歌曲專屬 16-Gene Visual DNA 程序化流體與超弦粒子保底演算法 (AetherDNA™ v3.5)
     - 依據曲目獨立隨機種子生成專屬視覺架構，確保每首歌曲保底畫面 1-of-1 獨一無二。
-    - 支援 12 大張量幾何波場 (LiquidMetals, GasNebula, QuantumPlasma, GoldenLava, CyberMercury,
+    - 支援 16 大張量幾何波場 (LiquidMetals, GasNebula, QuantumPlasma, GoldenLava, CyberMercury,
       TuringReactionDiffusion, QuantumStrings, CyberGridHorizon, VortexSingularity,
-      BioluminescentMycelium, GlitchTopography, StrobeShockwave)。
-    - 支援 10,000+ 顆高速向量化超弦粒子物理場 (Vectorized Particle Field SIMD)。
+      BioluminescentMycelium, GlitchTopography, StrobeShockwave,
+      KelvinHelmholtzClouds, RayleighTaylorPlume, AizawaStrangeAttractor, PhysarumTransportVein)。
+    - 支援 10,000+ 顆高速向量化超弦粒子物理場與 4 大軌道方程 (spiral_vortex, lemniscate_infinity, chladni_lattice, fountain_plume)。
     - 深度樂段自適應 (Section-Aware Evolving Morphing)，各段落幾何張力自動演化。
     - 深度耦合音訊聲學特徵 (stereo_width, roughness, centroid, percussive, audio_samples, sub_bass)。
     - 整合 Tri-Color 電影級調色盤、ACES 軟膝色調映射與 2.39:1 變形暗角。
     - 以全曲時間戳 t 作為自變數，進行常數級 O(1) 時間連續演化。
     """
+    PARTICLE_ORBITS = ['spiral_vortex', 'lemniscate_infinity', 'chladni_lattice', 'fountain_plume']
+
     def __init__(self, song_key: str = "default_track"):
         import hashlib
         import colorsys
@@ -7558,7 +9450,8 @@ class SongProceduralFluidEngine:
         self.all_viscosities = [
             'LiquidMetals', 'GasNebula', 'QuantumPlasma', 'GoldenLava', 'CyberMercury',
             'TuringReactionDiffusion', 'QuantumStrings', 'CyberGridHorizon', 'VortexSingularity',
-            'BioluminescentMycelium', 'GlitchTopography', 'StrobeShockwave'
+            'BioluminescentMycelium', 'GlitchTopography', 'StrobeShockwave',
+            'KelvinHelmholtzClouds', 'RayleighTaylorPlume', 'AizawaStrangeAttractor', 'PhysarumTransportVein'
         ]
         # 為不同樂段打散專屬幾何風格映射，確保樂段間各具辨識度
         shuffled_visc = list(self.all_viscosities)
@@ -7574,6 +9467,7 @@ class SongProceduralFluidEngine:
         }
         self.gene_viscosity = self.section_visc_map['Verse']
         self.gene_harmony_mode = rng.choice(['split_complementary', 'triadic', 'analogous', 'neon_duotone'])
+        self.gene_particle_orbit = rng.choice(self.PARTICLE_ORBITS)
         self.gene_fluid_scale = rng.uniform(0.6, 2.2)
         self.gene_turbulence_freq = rng.uniform(0.4, 3.5)
         self.gene_bloom_radius = rng.uniform(0.4, 1.2)
@@ -7606,7 +9500,7 @@ class SongProceduralFluidEngine:
         self.part_is_dust = (p_rng.uniform(0.0, 1.0, self.num_particles) < 0.35)
 
     def _compute_wavefield(self, visc: str, xx, yy, tau: float, sub_bass: float, beat_energy: float, centroid: float, roughness: float, stereo_width: float, percussive: float, col_primary, col_secondary, col_accent):
-        """內部張量幾何波場算子生成器"""
+        """內部張量幾何波場算子生成器 (16 大波場)"""
         if visc == 'LiquidMetals':
             dx = np.sin(yy * (2.2 * self.gene_fluid_scale) + tau * 0.8 + sub_bass * 1.5)
             dy = np.cos(xx * (1.8 * self.gene_fluid_scale) - tau * 0.7 + beat_energy * 1.2)
@@ -7710,6 +9604,39 @@ class SongProceduralFluidEngine:
             edges = np.exp(-np.abs(bands - 0.5) * 8.0) * (0.9 + centroid * 0.8)
             return col_secondary * 0.25 + edges[:, :, None] * (col_primary * 0.8 + col_accent * 1.0)
 
+        elif visc == 'KelvinHelmholtzClouds':
+            shear = np.tanh(yy * 2.8) * (1.2 + sub_bass)
+            billow = np.sin(xx * (3.6 * self.gene_fluid_scale) + shear * 2.5 - tau * 1.4)
+            curl_y = yy + 0.35 * np.sin(xx * 4.0 - tau * 1.8) * np.exp(-yy * yy * 2.5)
+            vortex_wave = np.cos(curl_y * 5.0 + billow * 1.8)
+            norm_w = np.clip((vortex_wave + 1.0) * 0.5, 0.0, 1.0)
+            crest = np.power(norm_w, 3.5) * (0.9 + beat_energy * 1.1)
+            return np.clip((1.0 - norm_w[:, :, None]) * col_secondary * 0.4 + norm_w[:, :, None] * col_primary + crest[:, :, None] * col_accent, 0.0, 255.0)
+
+        elif visc == 'RayleighTaylorPlume':
+            plume_x = xx + 0.25 * np.sin(yy * 3.5 - tau * 1.2)
+            mushroom = np.sin(plume_x * (4.0 * self.gene_fluid_scale)) * np.exp(-((yy - np.sin(tau * 0.5) * 0.4)**2) * 1.8)
+            cap = np.exp(-np.abs(yy + 0.45 * np.cos(plume_x * 3.8 + tau)) * (4.5 - 1.5 * sub_bass))
+            norm_w = np.clip(np.abs(mushroom) * 0.6 + cap * (0.8 + sub_bass), 0.0, 1.0)
+            return np.clip(col_secondary * 0.2 + norm_w[:, :, None] * (col_primary * 0.7 + col_accent * 1.1), 0.0, 255.0)
+
+        elif visc == 'AizawaStrangeAttractor':
+            r_sq = xx**2 + yy**2
+            phi = np.arctan2(yy, xx)
+            torus_z = np.sin(r_sq * 3.2 - tau * 1.3)
+            stream = np.sin(phi * 4.0 + r_sq * 5.0 - tau * 2.2) * (torus_z - 0.7)
+            ribbon = np.exp(-np.abs(stream) * 5.0) * (0.9 + stereo_width * 0.9)
+            norm_w = np.clip(ribbon, 0.0, 1.0)
+            return np.clip(col_secondary * 0.2 + norm_w[:, :, None] * (col_primary * 0.5 + col_accent * 1.4), 0.0, 255.0)
+
+        elif visc == 'PhysarumTransportVein':
+            w1 = np.sin(xx * 5.0 + np.sin(yy * 4.5 + tau * 0.7) * 1.6)
+            w2 = np.cos(yy * 5.0 - np.sin(xx * 4.5 - tau * 0.6) * 1.6)
+            network = np.exp(-np.abs(w1 * w2) * (9.5 - 3.0 * sub_bass))
+            spores = np.power(np.clip(np.cos(xx * 8.0 + tau) * np.sin(yy * 8.0 - tau), 0.0, 1.0), 6.0)
+            norm_w = np.clip(network * (0.9 + roughness) + spores * (0.6 + beat_energy), 0.0, 1.0)
+            return np.clip(col_secondary * 0.18 + norm_w[:, :, None] * (col_primary * 0.65 + col_accent * 1.25), 0.0, 255.0)
+
         else:  # StrobeShockwave
             r_dist = np.sqrt(xx**2 + (yy * 1.1)**2)
             shock = np.sin(r_dist * 12.0 - tau * 4.0 + beat_energy * 3.0)
@@ -7719,7 +9646,7 @@ class SongProceduralFluidEngine:
 
     def render_emergency_frame(self, w: int, h: int, t: float, beat_energy: float = 0.5, sub_bass: float = 0.5, chord_hex: str = "#a855f7", audio_feats: dict = None, section_name: str = "Verse", morph_weight: float = 0.0, prev_section_name: str = None):
         """
-        高質感有機程序化視覺保底 (Multi-Layer Procedural Spectrum, 12 Geometries & Vectorized Particle Field)
+        高質感有機程序化視覺保底 (Multi-Layer Procedural Spectrum, 16 Geometries & 4-Orbit Vectorized Particle Field)
         """
         try:
             import colorsys
@@ -7788,23 +9715,33 @@ class SongProceduralFluidEngine:
                     )
                     small_rgb = small_rgb * (1.0 - morph_weight) + prev_rgb * morph_weight
 
-            # 🌌 注入 10,000+ 顆高速向量化超弦雙軌粒子物理場 (SIMD: Kick Shock + Hihat Micro-dust)
+            # 🌌 注入 8,192 顆高速向量化超弦雙軌粒子物理場 (4 大粒子軌道基因 + Kick Shock + Hihat Micro-dust)
             try:
-                # 粒子動態坐標更新
                 p_t = tau * self.part_speed
-                p_rad = np.sqrt(self.part_x0**2 + self.part_y0**2)
-                p_ang = np.arctan2(self.part_y0, self.part_x0) + p_t * 0.4 + beat_energy * 0.6
-                
-                # 軌道 1: 重音 Kick 衝擊波徑向位移
-                # 軌道 2: Hihat 滾奏空氣微塵高頻微抖動
                 hihat_boost = (1.5 if hihat_trigger else 1.0) * (0.8 + hihat_density * 1.2)
-                p_curr_rad = p_rad + np.sin(p_t + self.part_phase) * 0.2 + (beat_energy * 0.35)
-                
                 dust_jitter = np.where(self.part_is_dust, np.sin(p_t * 6.0) * (0.12 * hihat_boost), 0.0).astype(np.float32)
-                p_curr_rad = p_curr_rad + dust_jitter
+                orbit_mode = getattr(self, 'gene_particle_orbit', 'spiral_vortex')
 
-                curr_px = np.cos(p_ang) * p_curr_rad
-                curr_py = np.sin(p_ang) * p_curr_rad
+                if orbit_mode == 'lemniscate_infinity':
+                    phi_p = p_t * 0.55 + self.part_phase
+                    denom_p = 1.0 + np.sin(phi_p) ** 2
+                    scale_l = (1.15 + 0.35 * beat_energy) * (0.55 + 0.45 * np.abs(self.part_x0))
+                    curr_px = scale_l * aspect * np.cos(phi_p) / denom_p + dust_jitter
+                    curr_py = scale_l * np.sin(phi_p) * np.cos(phi_p) / denom_p + self.part_y0 * 0.25
+                elif orbit_mode == 'chladni_lattice':
+                    curr_px = self.part_x0 * aspect + 0.22 * np.sin(3.0 * self.part_y0 + p_t * 0.5) * (1.0 + sub_bass)
+                    curr_py = self.part_y0 + 0.22 * np.cos(4.0 * self.part_x0 - p_t * 0.5) * (1.0 + sub_bass) + dust_jitter
+                elif orbit_mode == 'fountain_plume':
+                    cycle_y = ((self.part_y0 + 1.5 - p_t * 0.35) % 3.0) - 1.5
+                    plume_spread = (1.5 - cycle_y) * (0.35 + 0.25 * beat_energy)
+                    curr_px = self.part_x0 * plume_spread + np.sin(p_t + self.part_phase) * 0.15 + dust_jitter
+                    curr_py = cycle_y
+                else:  # spiral_vortex
+                    p_rad = np.sqrt(self.part_x0**2 + self.part_y0**2)
+                    p_ang = np.arctan2(self.part_y0, self.part_x0) + p_t * 0.4 + beat_energy * 0.6
+                    p_curr_rad = p_rad + np.sin(p_t + self.part_phase) * 0.2 + (beat_energy * 0.35) + dust_jitter
+                    curr_px = np.cos(p_ang) * p_curr_rad
+                    curr_py = np.sin(p_ang) * p_curr_rad
 
                 # 映射粒子至網格索引
                 grid_px = ((curr_px / (1.5 * aspect) + 1.0) * 0.5 * dw).astype(np.int32)
@@ -7869,3 +9806,871 @@ class SongProceduralFluidEngine:
             return Image.new("RGBA", (w, h), (15, 15, 25, 255))
 
 
+
+
+class AcousticExcitationSource:
+    """
+    聲學微擾動初值激勵源 (Acoustic Micro-Perturbation & Ganzfeld Excitation Source)
+    -------------------------------------------------------------------------
+    解決「純特效無視覺模組」架構下的「虛無起點悖論 (Ex Nihilo Dilemma)」：
+    當輸入為空或全黑畫布時，完全不依賴任何外部圖片或 p5.js 幾何模組，
+    直接於 1/8 分頻網格上依據實時音訊包絡 (Sub-Bass, Harmonic, Ethereal, Centroid)
+    合成無邊界 James Turrell Ganzfeld 完全光場、Brian Eno 高斯色塊種子或聲學駐波波包，
+    再以雙線性 SIMD 上採樣至 4K/1080p，為後續 92 款偏微分與流體算子提供連續可微分的梯度場。
+    """
+
+    SEED_MODES = (
+        'turrell_ganzfeld',
+        'eno_glacial_garden',
+        'abyssal_caustics',
+        'cymatic_sanctuary',
+        'cosmic_attractor',
+        'kinetic_monolith'
+    )
+
+    # 北歐深海與莫蘭迪冥想基底調色盤 (RGB float32)
+    AMBIENT_PALETTES = {
+        'turrell_ganzfeld': (
+            np.array([16.0, 28.0, 48.0], dtype=np.float32),
+            np.array([42.0, 68.0, 96.0], dtype=np.float32),
+            np.array([92.0, 118.0, 142.0], dtype=np.float32),
+        ),
+        'eno_glacial_garden': (
+            np.array([18.0, 32.0, 34.0], dtype=np.float32),
+            np.array([46.0, 78.0, 74.0], dtype=np.float32),
+            np.array([108.0, 136.0, 122.0], dtype=np.float32),
+        ),
+        'abyssal_caustics': (
+            np.array([12.0, 24.0, 42.0], dtype=np.float32),
+            np.array([28.0, 64.0, 92.0], dtype=np.float32),
+            np.array([78.0, 128.0, 152.0], dtype=np.float32),
+        ),
+        'cymatic_sanctuary': (
+            np.array([22.0, 24.0, 36.0], dtype=np.float32),
+            np.array([58.0, 62.0, 86.0], dtype=np.float32),
+            np.array([124.0, 118.0, 140.0], dtype=np.float32),
+        ),
+        'cosmic_attractor': (
+            np.array([14.0, 18.0, 34.0], dtype=np.float32),
+            np.array([48.0, 44.0, 78.0], dtype=np.float32),
+            np.array([104.0, 112.0, 148.0], dtype=np.float32),
+        ),
+        'kinetic_monolith': (
+            np.array([18.0, 20.0, 26.0], dtype=np.float32),
+            np.array([64.0, 82.0, 115.0], dtype=np.float32),
+            np.array([185.0, 120.0, 75.0], dtype=np.float32),
+        ),
+    }
+
+    def __init__(self, seed_mode: str = 'turrell_ganzfeld'):
+        self.seed_mode = seed_mode if seed_mode in self.SEED_MODES else 'turrell_ganzfeld'
+        self._grid_cache = None
+
+    def generate(self, w: int, h: int, t: float, audio_feats: Optional[Dict[str, Any]] = None,
+                 excitation_gain: float = 0.75) -> np.ndarray:
+        feats = audio_feats if isinstance(audio_feats, dict) else {}
+        sub_bass = float(feats.get('sub_bass', 0.5))
+        harmonic = float(feats.get('harmonic', 0.5))
+        ethereal = float(feats.get('ethereal', 0.6))
+        centroid = float(feats.get('centroid', feats.get('spectral_centroid', 0.45)))
+
+        dw = max(96, min(240, w // 8))
+        dh = max(54, min(135, h // 8))
+        if self._grid_cache is None or self._grid_cache[0] != (dw, dh):
+            ys, xs = np.mgrid[0:dh, 0:dw].astype(np.float32)
+            xn = (xs / float(dw)) * 2.0 - 1.0
+            yn = (ys / float(dh)) * 2.0 - 1.0
+            rn = np.hypot(xn, yn)
+            an = np.arctan2(yn, xn)
+            self._grid_cache = ((dw, dh), xn, yn, rn, an)
+        _, xn, yn, rn, an = self._grid_cache
+
+        c_deep, c_mid, c_glow = self.AMBIENT_PALETTES.get(
+            self.seed_mode, self.AMBIENT_PALETTES['turrell_ganzfeld']
+        )
+        gain = float(np.clip(excitation_gain * (0.75 + 0.35 * sub_bass + 0.25 * ethereal), 0.25, 1.45))
+
+        if self.seed_mode == 'turrell_ganzfeld':
+            # 無邊界穹頂雙色調漫射光場 + 慢速呼吸光暈
+            dome = np.exp(-(rn * rn) / (1.35 + 0.45 * sub_bass))
+            horizon = 0.5 + 0.5 * np.sin(yn * 2.2 - t * 0.45 + harmonic * 1.5)
+            wave_aur = 0.5 + 0.5 * np.cos(xn * 2.6 + np.sin(yn * 2.0 + t * 0.35) * 1.2)
+            w1 = np.clip(dome * 0.65 + horizon * 0.35, 0.0, 1.0)
+            w2 = np.clip(wave_aur * dome * (0.45 + 0.35 * ethereal), 0.0, 1.0)
+
+        elif self.seed_mode == 'eno_glacial_garden':
+            # Brian Eno 77 Million Paintings 多重異步慢速交疊色塊種子
+            b1 = np.exp(-((xn - 0.35 * math.cos(t * 0.31)) ** 2 + (yn - 0.30 * math.sin(t * 0.23)) ** 2) / 0.45)
+            b2 = np.exp(-((xn + 0.38 * math.sin(t * 0.27)) ** 2 + (yn - 0.28 * math.cos(t * 0.19)) ** 2) / 0.52)
+            b3 = 0.5 + 0.5 * np.sin((xn * 3.2 + yn * 2.8) + t * 0.4) * np.cos((xn * 2.1 - yn * 3.5) - t * 0.3)
+            w1 = np.clip(b1 * 0.6 + b2 * 0.55, 0.0, 1.0)
+            w2 = np.clip(b3 * (0.4 + 0.4 * harmonic), 0.0, 1.0)
+
+        elif self.seed_mode == 'abyssal_caustics':
+            # 深海垂直丁達爾光柱與水波交錯種子
+            rays = 0.5 + 0.5 * np.cos(xn * 5.5 + np.sin(yn * 3.0 + t * 0.5) * 0.9)
+            depth_atten = np.clip(1.0 - (yn + 1.0) * 0.35, 0.25, 1.0)
+            caustic_net = np.power(0.5 + 0.5 * np.sin(xn * 7.0 + t * 0.6) * np.cos(yn * 6.0 - t * 0.45), 2.0)
+            w1 = np.clip(rays * depth_atten, 0.0, 1.0)
+            w2 = np.clip(caustic_net * (0.45 + 0.4 * centroid), 0.0, 1.0)
+
+        elif self.seed_mode == 'cymatic_sanctuary':
+            # 克拉尼同心駐波與諧波花瓣種子
+            petals = np.cos(an * 4.0 + t * 0.25) * np.sin(rn * (6.0 + 2.0 * harmonic) - t * 0.5)
+            rings = 0.5 + 0.5 * np.cos(rn * 8.5 - t * 0.6)
+            w1 = np.clip(0.5 + 0.5 * petals, 0.0, 1.0)
+            w2 = np.clip(rings * np.exp(-rn * 0.65), 0.0, 1.0)
+
+        elif self.seed_mode == 'cosmic_attractor':
+            # 深空雙旋臂星雲種子
+            spiral = 0.5 + 0.5 * np.sin(an * 2.0 + rn * 5.0 - t * 0.55)
+            core = np.exp(-(rn * rn) / (0.65 + 0.3 * sub_bass))
+            w1 = np.clip(spiral * 0.7 + core * 0.3, 0.0, 1.0)
+            w2 = np.clip(core * (0.55 + 0.35 * ethereal), 0.0, 1.0)
+
+        else:  # kinetic_monolith
+            # 高對比幾何格柵與脈衝中心波包
+            grid_x = np.abs(np.sin(xn * 8.0 + t * 1.2))
+            grid_y = np.abs(np.cos(yn * 6.0 - t * 0.9))
+            pulse = np.exp(-(rn * rn) / (0.4 + 0.4 * sub_bass))
+            w1 = np.clip(np.maximum(grid_x, grid_y) * 0.75, 0.0, 1.0)
+            w2 = np.clip(pulse * (0.6 + 0.4 * centroid), 0.0, 1.0)
+
+        rgb_low = (
+            c_deep[None, None, :] * (1.0 - 0.5 * w1[:, :, None])
+            + c_mid[None, None, :] * w1[:, :, None]
+            + c_glow[None, None, :] * w2[:, :, None]
+        ) * gain
+        u8_low = np.clip(rgb_low, 8.0, 235.0).astype(np.uint8)
+        if cv2 is not None:
+            return cv2.resize(u8_low, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.array(Image.fromarray(u8_low).resize((w, h), Image.Resampling.BILINEAR))
+
+
+class CyberneticFeedbackGovernor:
+    """
+    控制論雙曲正切自動增益反饋調節器 (Hyperbolic Tangent AGC & Leaking Energy Integrator)
+    -------------------------------------------------------------------------------------
+    解決純反饋系統的兩大死穴：
+    1. 防白熱崩潰 (Anti-Whiteout Saturation)：當畫面平均亮度超出 target_luma 時，自動啟動雙曲正切軟壓縮與衰減。
+    2. 防熱寂黑屏 (Anti-Extinction Floor)：當畫面平均亮度低於 min_luma 時，自動補償增益並注入初值光場。
+    使封閉式時空反饋系統在數萬幀內始終穩定維持在「混沌的邊緣 (Edge of Chaos)」。
+    """
+
+    def __init__(self, target_luma: float = 0.34, min_luma: float = 0.14, max_luma: float = 0.62):
+        self.target_luma = float(target_luma)
+        self.min_luma = float(min_luma)
+        self.max_luma = float(max_luma)
+        self.feedback_buffer: Optional[np.ndarray] = None
+        self.last_luma_mean: float = 0.28
+        self.last_agc_gain: float = 1.0
+
+    def reset(self):
+        self.feedback_buffer = None
+        self.last_luma_mean = 0.28
+        self.last_agc_gain = 1.0
+
+    def step(self, current_frame: np.ndarray, seed_frame: np.ndarray,
+             persistence: float = 0.65, zoom_rate: float = 0.004,
+             rot_deg: float = 0.12, min_luma_override: Optional[float] = None) -> np.ndarray:
+        if current_frame is None or current_frame.size == 0 or cv2 is None:
+            return current_frame
+
+        h, w = current_frame.shape[:2]
+        persistence = float(np.clip(persistence, 0.05, 0.90))
+
+        if self.feedback_buffer is None or self.feedback_buffer.shape != current_frame.shape:
+            self.feedback_buffer = current_frame.copy()
+
+        # 對上一幀反饋緩衝進行微幅透視平流 (Zoom + Micro-Rotation)
+        M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(rot_deg), 1.0 + float(zoom_rate))
+        advected_fb = cv2.warpAffine(
+            self.feedback_buffer, M, (w, h),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT
+        )
+
+        # 融合當前自組織算子輸出與歷史反饋緩衝
+        blended = cv2.addWeighted(current_frame, 1.0 - persistence * 0.55, advected_fb, persistence * 0.55, 0)
+
+        # 抽樣計算感知平均亮度 (Rec.709 Luma, [0, 1])
+        step_y = max(1, h // 64)
+        step_x = max(1, w // 64)
+        sample = blended[::step_y, ::step_x, :3].astype(np.float32)
+        luma_mean = float(np.mean(0.2126 * sample[:, :, 0] + 0.7152 * sample[:, :, 1] + 0.0722 * sample[:, :, 2])) / 255.0
+        self.last_luma_mean = luma_mean
+
+        # 控制論自動增益調節 (Cybernetic AGC) —— 支援 void/sparse 負空間最低亮度放寬
+        eff_min = float(min_luma_override) if min_luma_override is not None else self.min_luma
+        if luma_mean < eff_min:
+            # 能量過低：注入初值種子光場並提升增益，杜絕黑屏熱寂
+            boost_ratio = min(1.65, (eff_min + 0.04) / max(luma_mean, 0.005))
+            self.last_agc_gain = boost_ratio
+            recover_weight = min(0.35, (eff_min - luma_mean) * 2.0)
+            offset = 2.0 if eff_min > 0.05 else 0.0
+            regulated = cv2.addWeighted(blended, min(1.35, boost_ratio * 0.85), seed_frame, recover_weight, offset)
+        elif luma_mean > self.max_luma:
+            # 能量過高：啟動雙曲正切軟膝壓縮，杜絕白熱暴走
+            damp_ratio = max(0.55, self.target_luma / max(luma_mean, 0.1))
+            self.last_agc_gain = damp_ratio
+            x_lut = np.arange(256, dtype=np.float32) / 255.0
+            knee = self.max_luma
+            lut_u8 = np.clip(knee * np.tanh((x_lut * damp_ratio) / knee) * 255.0, 0, 240).astype(np.uint8)
+            regulated = cv2.LUT(blended, lut_u8)
+        else:
+            self.last_agc_gain = 1.0
+            regulated = blended
+
+        # 存入反饋記憶環
+        self.feedback_buffer = cv2.addWeighted(regulated, 0.75, seed_frame, 0.25, 0)
+        return regulated
+
+
+class AutonomousPureFXEngine:
+    """
+    純特效無模組自激生成引擎 (Autonomous Pure-FX Generative MV Engine)
+    ------------------------------------------------------------------
+    完全不依賴任何外部視覺模組（p5.js、WebGL 模板、圖片序列），
+    以「初值光場激勵 -> 自組織偏微分湧現 -> 流體與粒子平流 -> 控制論時空反饋 -> 光學干涉與 OKLab 色度鎖定」
+    五階管線，從虛無中自激生成整首 4K 60FPS 音樂錄影帶。
+    特別針對 Ambient / Drone 曲風內建「無拍點多相位正弦潮汐包絡 (Continuous Envelope Tide Engine)」
+    與「時間膨脹降頻 (Time Dilation)」。
+    """
+
+    AUTOPOIETIC_PRESETS: Dict[str, Dict[str, Any]] = {
+        'turrell_ganzfeld': {
+            'id': 'turrell_ganzfeld',
+            'title': '🌌 Turrell 極光完全光場 (Ganzfeld Light Field)',
+            'mode': 'ambient',
+            'seed_mode': 'turrell_ganzfeld',
+            'time_dilation': 0.06,
+            'fx_stack': [
+                'kelvin_helmholtz_billows',
+                'thin_film_iridescence',
+                'photochemical_halation_weave',
+                'birefringence_stress_glass',
+            ],
+            'desc': 'James Turrell 無邊界完全光場結合高空雲浪、奈米薄膜干涉虹彩與膠片暖紅暈。'
+        },
+        'eno_glacial_garden': {
+            'id': 'eno_glacial_garden',
+            'title': '🌿 Eno 七千七百萬生態花園 (Glacial Bio-Garden)',
+            'mode': 'ambient',
+            'seed_mode': 'eno_glacial_garden',
+            'time_dilation': 0.05,
+            'fx_stack': [
+                'particle_lenia_life',
+                'physarum_slime_network',
+                'anisotropic_kuwahara_flow',
+                'thin_film_iridescence',
+            ],
+            'desc': 'Brian Eno 冰川演化哲學，連續核人工生命 Lenia、黏菌螢光脈管與張量油彩筆觸緩慢交融。'
+        },
+        'abyssal_caustics': {
+            'id': 'abyssal_caustics',
+            'title': '🌊 深海焦散與馬蘭戈尼液膜 (Abyssal Caustics & Tears)',
+            'mode': 'ambient',
+            'seed_mode': 'abyssal_caustics',
+            'time_dilation': 0.07,
+            'fx_stack': [
+                'marangoni_tears_flow',
+                'acoustic_cavitation_bubbles',
+                'kelvin_helmholtz_billows',
+                'schlieren_thermal_refraction',
+            ],
+            'desc': '深海幽藍丁達爾光柱穿透馬蘭戈尼表面張力液膜、微氣泡透鏡與紋影熱流折射。'
+        },
+        'cymatic_sanctuary': {
+            'id': 'cymatic_sanctuary',
+            'title': '🔔 克拉尼聲學駐波聖殿 (Cymatic Nodal Sanctuary)',
+            'mode': 'ambient',
+            'seed_mode': 'cymatic_sanctuary',
+            'time_dilation': 0.06,
+            'fx_stack': [
+                'chladni_sand_aggregation',
+                'leapfrog_vortex_rings',
+                'birefringence_stress_glass',
+                'photochemical_halation_weave',
+            ],
+            'desc': '長音基頻共鳴驅動 4,096 顆微沙滑向駐波節線，伴隨雙渦環互穿與光學雙折射應力環。'
+        },
+        'cosmic_attractor': {
+            'id': 'cosmic_attractor',
+            'title': '🪐 深空星雲與奇異吸引子 (Cosmic Strange Attractor)',
+            'mode': 'ambient',
+            'seed_mode': 'cosmic_attractor',
+            'time_dilation': 0.08,
+            'fx_stack': [
+                'aizawa_attractor_stream',
+                'boids_flocking_murmuration',
+                'anamorphic_streak_flare',
+                'thin_film_iridescence',
+            ],
+            'desc': '三維相空間 Aizawa 奇異吸引子星塵流帶、椋鳥群聚氣流與寬銀幕微光拉絲。'
+        },
+        'kinetic_monolith': {
+            'id': 'kinetic_monolith',
+            'title': '⚡ Demoscene 工業反饋風暴 (Kinetic Feedback Storm)',
+            'mode': 'kinetic',
+            'seed_mode': 'kinetic_monolith',
+            'time_dilation': 0.85,
+            'fx_stack': [
+                'ballistic_laser_shrapnel',
+                'karman_vortex_street',
+                'jfa_geodesic_contour',
+                'quadtree_adaptive_subdivision',
+            ],
+            'desc': '高張力 Demoscene 純程序化幾何風暴，結合卡門渦街、彈道雷射破片與 JFA 距離場等高線。'
+        },
+    }
+
+    GENOME_PRESET_ID = 'infinite_genome'
+
+    def __init__(self, seed_string: str = "pure_fx_autopoietic", preset_id: str = 'turrell_ganzfeld',
+                 mode: str = 'ambient', genome: Any = None):
+        self.genome = None
+        self.genome_excitation = None
+        self.director_bridge = None
+        self.seed_string = str(seed_string)
+        self.preset_id = preset_id if preset_id in self.AUTOPOIETIC_PRESETS else 'turrell_ganzfeld'
+        preset_cfg = self.AUTOPOIETIC_PRESETS[self.preset_id]
+        self.mode = mode if mode in ('ambient', 'kinetic') else preset_cfg.get('mode', 'ambient')
+
+        genre_str = 'ambient_drone' if self.mode == 'ambient' else 'hard_techno'
+        self.post_processor = PostProcessor(seed_string=self.seed_string, genre=genre_str)
+        self.excitation = AcousticExcitationSource(seed_mode=preset_cfg.get('seed_mode', 'turrell_ganzfeld'))
+        self.governor = CyberneticFeedbackGovernor(
+            target_luma=0.26 if self.mode == 'ambient' else 0.42,
+            min_luma=0.06,
+            max_luma=0.58 if self.mode == 'ambient' else 0.72
+        )
+        self.particle_engine = AudioParticleFluidEngine(
+            seed_string=self.seed_string,
+            is_hard_techno=(self.mode == 'kinetic')
+        )
+        from pure_fx_volumetric_3d import PureFX3DVolumetricCameraEngine
+        self.volumetric_3d_engine = PureFX3DVolumetricCameraEngine(
+            seed_string=self.seed_string,
+            mode=self.mode
+        )
+        self.safety_limiter = PhotosensitiveSafetyLimiter(window_size=30)
+
+        # 可動態調整的六大控制論推子參數 + 3D 具象資產介入模式 + ArtDirectorSentinel 閉環微調參數
+        self.params = {
+            'time_dilation': float(preset_cfg.get('time_dilation', 0.06)),
+            'excitation_luminance': 0.75,
+            'fluid_morph_depth': 0.80,
+            'feedback_persistence': 0.65,
+            'particle_density': 0.85,
+            'chroma_ceiling': 0.185 if self.mode == 'ambient' else 0.22,
+            # Sentinel 閉環自癒白名單參數 (P0 打通)
+            'shadow_boost': 0.0,
+            'soft_knee_factor': 0.90,
+            'geom_boost': 1.0,
+            'circuit_breaker': False,
+            'asset_presence_mode': 'pure_field',
+        }
+        self.last_telemetry: Dict[str, Any] = {}
+        if genome is not None:
+            self.apply_genome(genome)
+        elif preset_id == self.GENOME_PRESET_ID:
+            self.compose_genome_for_song(self.seed_string, mode=self.mode, ledger=None)
+
+    # ───────────── ♾️ 5000+ 曲目無限基因組 × 三大導演系統全面合流 ─────────────
+    def apply_genome(self, genome: Any, audio_telemetry: Optional[Dict[str, Any]] = None,
+                     total_duration: float = 180.0):
+        """
+        載入單曲基因組並自動啟動「三大導演合流中樞」(PureFXUnifiedDirectorBridge)：
+        L1 AuteurWorldviewOntologyEngine × L2 DirectorChoreographer × L3 AmbientChronosDirector
+        """
+        from pure_fx_genome import (
+            PureFXSongGenome,
+            GenomeExcitationSynthesizer,
+            PureFXUnifiedDirectorBridge,
+        )
+        if isinstance(genome, dict):
+            genome = PureFXSongGenome.from_dict(genome)
+        self.genome = genome
+        self.genome_excitation = GenomeExcitationSynthesizer(genome)
+        self.director_bridge = PureFXUnifiedDirectorBridge(
+            genome, audio_telemetry=audio_telemetry, total_duration=total_duration
+        )
+        self.preset_id = self.GENOME_PRESET_ID
+        self.mode = genome.mode
+        if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine is not None:
+            self.volumetric_3d_engine.reseed(
+                f"{genome.song_key}::{genome.genome_id}",
+                mode=self.mode,
+                world_matrix=getattr(genome, 'world_matrix', None),
+            )
+        self.params['time_dilation'] = float(genome.time_dilation)
+        self.params['feedback_persistence'] = float(genome.feedback_persistence)
+        self.params['particle_density'] = float(genome.particle_density)
+        self.params['chroma_ceiling'] = 0.185 if self.mode == 'ambient' else 0.22
+        self.governor.target_luma = 0.26 if self.mode == 'ambient' else 0.42
+        self.governor.min_luma = 0.06
+        self.governor.max_luma = 0.58 if self.mode == 'ambient' else 0.72
+        self.governor.reset()
+
+    def orchestrate_with_directors(self, audio_telemetry: Optional[Dict[str, Any]] = None,
+                                   total_duration: float = 180.0) -> Optional[Dict[str, Any]]:
+        """根據實際音軌遙測數據重新編排三大導演合流分鏡劇本，並回傳 AIDirectorCallSheetWidget 兼容劇本"""
+        if self.genome is None:
+            self.compose_genome_for_song(self.seed_string, mode=self.mode)
+        from pure_fx_genome import PureFXUnifiedDirectorBridge
+        self.director_bridge = PureFXUnifiedDirectorBridge(
+            self.genome, audio_telemetry=audio_telemetry, total_duration=total_duration
+        )
+        return self.director_bridge.director_script
+
+    def compose_genome_for_song(self, song_key: str, mode: Optional[str] = None,
+                                audio_fp: Optional[Dict[str, Any]] = None,
+                                ledger: Any = 'default',
+                                audio_telemetry: Optional[Dict[str, Any]] = None,
+                                total_duration: float = 180.0):
+        """透過持久化帳本為曲目合成（或決定性重現）唯一基因組並立即套用三大導演合流"""
+        from pure_fx_genome import PureFXGenomeComposer, PureFXGenomeLedger
+        if ledger == 'default':
+            ledger = PureFXGenomeLedger()
+        composer = PureFXGenomeComposer(ledger)
+        genome = composer.compose(song_key, mode or self.mode, audio_fp)
+        self.apply_genome(genome, audio_telemetry=audio_telemetry, total_duration=total_duration)
+        return genome
+
+    def clear_genome(self, preset_id: str = 'turrell_ganzfeld'):
+        self.genome = None
+        self.genome_excitation = None
+        self.director_bridge = None
+        self.set_preset(preset_id if preset_id in self.AUTOPOIETIC_PRESETS else 'turrell_ganzfeld')
+
+    def current_fx_stack(self, section_name: str = 'Verse') -> List[str]:
+        if self.genome is not None:
+            return self.genome.stack_for_section(section_name)
+        return list(self.AUTOPOIETIC_PRESETS.get(self.preset_id, self.AUTOPOIETIC_PRESETS['turrell_ganzfeld']).get('fx_stack', []))
+
+    def set_preset(self, preset_id: str):
+        if preset_id == self.GENOME_PRESET_ID:
+            self.compose_genome_for_song(self.seed_string, mode=self.mode, ledger=None)
+            return
+        if preset_id in self.AUTOPOIETIC_PRESETS:
+            self.genome = None
+            self.genome_excitation = None
+            self.director_bridge = None
+            self.preset_id = preset_id
+            cfg = self.AUTOPOIETIC_PRESETS[preset_id]
+            self.mode = cfg.get('mode', self.mode)
+            self.excitation.seed_mode = cfg.get('seed_mode', 'turrell_ganzfeld')
+            self.params['time_dilation'] = float(cfg.get('time_dilation', 0.06))
+            if self.mode == 'ambient':
+                self.params['chroma_ceiling'] = min(self.params.get('chroma_ceiling', 0.068), 0.085)
+
+    def update_params(self, new_params: Dict[str, Any]):
+        if isinstance(new_params, dict):
+            trim_bounds = {
+                'shadow_boost': (0.0, 0.35),
+                'soft_knee_factor': (0.85, 1.50),
+                'geom_boost': (0.85, 1.45),
+            }
+            for k, v in new_params.items():
+                if k == 'asset_presence_mode':
+                    self.params[k] = str(v)
+                    if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine is not None:
+                        self.volumetric_3d_engine.asset_presence_mode = str(v)
+                elif k == 'circuit_breaker':
+                    self.params[k] = bool(v)
+                elif k in trim_bounds:
+                    lo, hi = trim_bounds[k]
+                    self.params[k] = float(np.clip(float(v), lo, hi))
+                elif k in self.params:
+                    self.params[k] = float(v)
+
+    def _compute_tidal_weights(self, t: float, audio_feats: Dict[str, Any], is_beat: bool, beat_energy: float) -> List[float]:
+        """
+        計算四層自組織算子的動態潮汐權重：
+        - Ambient 模式下：不依賴 is_beat，由 4 組相位差 π/2 的慢速正弦潮汐波與音訊連續包絡耦合。
+        - Kinetic 模式下：隨拍點與段落能量快速切換激發。
+        """
+        sub_bass = float(audio_feats.get('sub_bass', 0.5))
+        harmonic = float(audio_feats.get('harmonic', 0.5))
+        ethereal = float(audio_feats.get('ethereal', 0.6))
+        percussive = float(audio_feats.get('percussive', 0.3))
+        depth = float(self.params.get('fluid_morph_depth', 0.80))
+
+        if self.mode == 'ambient':
+            # 週期約 18~32 秒的四相位慢速潮汐呼吸波
+            omega = t * 0.22
+            w0 = (0.55 + 0.45 * math.sin(omega + 0.0)) * (0.7 + 0.3 * sub_bass) * depth
+            w1 = (0.50 + 0.45 * math.sin(omega + 1.57)) * (0.7 + 0.3 * harmonic) * depth
+            w2 = (0.45 + 0.45 * math.sin(omega + 3.14)) * (0.7 + 0.3 * ethereal) * depth
+            w3 = (0.45 + 0.40 * math.sin(omega + 4.71)) * (0.7 + 0.3 * (sub_bass + ethereal) * 0.5) * depth
+            return [float(np.clip(w, 0.18, 1.15)) for w in (w0, w1, w2, w3)]
+        else:
+            beat_boost = (0.35 * beat_energy) if is_beat else 0.0
+            w0 = (0.65 + 0.35 * percussive + beat_boost) * depth
+            w1 = (0.55 + 0.35 * sub_bass + beat_boost) * depth
+            w2 = (0.50 + 0.35 * harmonic) * depth
+            w3 = (0.45 + 0.35 * ethereal + beat_boost * 0.5) * depth
+            return [float(np.clip(w, 0.20, 1.35)) for w in (w0, w1, w2, w3)]
+
+    def _apply_single_operator(self, fx_name: str, img_np: np.ndarray, t_eff: float,
+                               weight: float, audio_feats: Dict[str, Any], idx: int,
+                               section_name: str = 'Verse', is_beat: bool = False) -> np.ndarray:
+        pp = self.post_processor
+        sub_bass = float(audio_feats.get('sub_bass', 0.5))
+        percussive = float(audio_feats.get('percussive', 0.3))
+        roughness = float(audio_feats.get('roughness', 0.3))
+        ethereal = float(audio_feats.get('ethereal', 0.6))
+        harmonic = float(audio_feats.get('harmonic', 0.6))
+        stereo_width = float(audio_feats.get('stereo_width', 0.7))
+        centroid = float(audio_feats.get('centroid', 0.5))
+        chord_brightness = float(audio_feats.get('chord_brightness', 0.55))
+        beat_energy = float(audio_feats.get('beat_energy', sub_bass * 0.8))
+        turbulence = float(audio_feats.get('turbulence', roughness * 0.6 + sub_bass * 0.3))
+        arousal = float(audio_feats.get('arousal', 0.4 + 0.4 * beat_energy))
+        lowpass = float(audio_feats.get('lowpass', 0.5))
+        chord_name = str(audio_feats.get('chord_name', 'N.C.'))
+
+        genre_tag = 'ambient_drone' if self.mode == 'ambient' else 'techno'
+        feats_with_flag = dict(audio_feats)
+        if self.mode == 'ambient':
+            feats_with_flag['force_ambient_color'] = True
+
+        g = self.genome
+        if g is not None:
+            chord_hue = float(audio_feats.get('chord_hue', (g.base_hue + g.hue_offsets[idx % 4]) % 360.0))
+            var_idx = g.variant_index(idx, section_name)
+            # 每曲鎖定 DNA：段落內穩定、跨段落相變，杜絕逐幀隨機抽樣靜態 4 組 ACES 調色盤
+            t_lock = math.floor(t_eff * 0.5) / 0.5
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna(
+                fx_name, t_lock, 0.5, feats_with_flag, song_seed=g.index * 131 + idx * 17, genre=genre_tag
+            )
+            dna.update(g.dna_overrides(idx, section_name, t_eff))
+            dna['t'] = t_eff
+            dna['beat_energy'] = beat_energy
+        else:
+            chord_hue = float(audio_feats.get('chord_hue', 200.0))
+            var_idx = idx % 5
+            dna = FXPolymorphicMutationEngine.generate_invocation_dna(
+                fx_name, t_eff, beat_energy, feats_with_flag, song_seed=idx * 17, genre=genre_tag
+            )
+        k_off = int((stereo_width - 0.5) * 120.0)
+
+        dispatch = {
+            # ── Row 10 流體 / 粒子 ──
+            'physarum_slime_network': lambda: pp.apply_physarum_slime_network_custom(img_np, t_eff, weight, ethereal, harmonic, dna),
+            'kelvin_helmholtz_billows': lambda: pp.apply_kelvin_helmholtz_billows_custom(img_np, t_eff, weight, sub_bass, roughness, dna),
+            'rayleigh_taylor_plumes': lambda: pp.apply_rayleigh_taylor_plumes_custom(img_np, t_eff, weight, sub_bass, beat_energy, dna),
+            'karman_vortex_street': lambda: pp.apply_karman_vortex_street_custom(img_np, t_eff, weight, percussive, roughness, dna),
+            'particle_lenia_life': lambda: pp.apply_particle_lenia_life_custom(img_np, t_eff, weight, harmonic, ethereal, dna),
+            'boids_flocking_murmuration': lambda: pp.apply_boids_flocking_murmuration_custom(img_np, t_eff, weight, stereo_width, percussive, dna),
+            'aizawa_attractor_stream': lambda: pp.apply_aizawa_attractor_stream_custom(img_np, t_eff, weight, stereo_width, harmonic, dna),
+            'leapfrog_vortex_rings': lambda: pp.apply_leapfrog_vortex_rings_custom(img_np, t_eff, weight, sub_bass, beat_energy, dna),
+            'acoustic_cavitation_bubbles': lambda: pp.apply_acoustic_cavitation_bubbles_custom(img_np, t_eff, weight, sub_bass, percussive, dna),
+            'ballistic_laser_shrapnel': lambda: pp.apply_ballistic_laser_shrapnel_custom(img_np, t_eff, weight, percussive, beat_energy, dna),
+            'marangoni_tears_flow': lambda: pp.apply_marangoni_tears_flow_custom(img_np, t_eff, weight, ethereal, chord_brightness, dna),
+            'chladni_sand_aggregation': lambda: pp.apply_chladni_sand_aggregation_custom(img_np, t_eff, weight, percussive, harmonic, dna),
+            # ── Row 9 光學 / 數碼拓撲 ──
+            'anisotropic_kuwahara_flow': lambda: pp.apply_anisotropic_kuwahara_flow_custom(img_np, t_eff, weight, harmonic, roughness, dna),
+            'photochemical_halation_weave': lambda: pp.apply_photochemical_halation_weave_custom(img_np, t_eff, weight, sub_bass, chord_brightness, dna),
+            'thin_film_iridescence': lambda: pp.apply_thin_film_iridescence_custom(img_np, t_eff, weight, ethereal, centroid, dna),
+            'anamorphic_streak_flare': lambda: pp.apply_anamorphic_streak_flare_custom(img_np, t_eff, weight, beat_energy, chord_brightness, dna),
+            'birefringence_stress_glass': lambda: pp.apply_birefringence_stress_glass_custom(img_np, t_eff, weight, sub_bass, harmonic, dna),
+            'schlieren_thermal_refraction': lambda: pp.apply_schlieren_thermal_refraction_custom(img_np, t_eff, weight, sub_bass, roughness, dna),
+            'quadtree_adaptive_subdivision': lambda: pp.apply_quadtree_adaptive_subdivision_custom(img_np, t_eff, weight, percussive, beat_energy, dna),
+            'jfa_geodesic_contour': lambda: pp.apply_jfa_geodesic_contour_custom(img_np, t_eff, weight, percussive, harmonic, dna),
+            'bayer_brutalist_dither': lambda: pp.apply_bayer_brutalist_dither_custom(img_np, t_eff, weight, roughness, beat_energy, dna),
+            'ntsc_yiq_chroma_crawl': lambda: pp.apply_ntsc_yiq_chroma_crawl_custom(img_np, t_eff, weight, centroid, roughness, dna),
+            'optical_flow_codec_mosh': lambda: pp.apply_optical_flow_codec_mosh_custom(img_np, t_eff, weight, turbulence, percussive, dna),
+            'cyclic_cellular_automata': lambda: pp.apply_cyclic_cellular_automata_custom(img_np, t_eff, weight, harmonic, sub_bass, dna),
+            # ── Row 8 幾何 / 拓撲 ──
+            'hyper_dimensional_fold': lambda: pp.apply_hyper_dimensional_fold_custom(img_np, t_eff, weight, sub_bass, beat_energy, is_beat, dna),
+            'reaction_diffusion_growth': lambda: pp.apply_reaction_diffusion_growth_custom(img_np, t_eff, weight, sub_bass, ethereal, dna),
+            'delaunay_voronoi_mesh': lambda: pp.apply_delaunay_voronoi_mesh_custom(img_np, t_eff, weight, percussive, roughness, dna),
+            'slit_scan_time_warp': lambda: pp.apply_slit_scan_time_warp_custom(img_np, t_eff, weight, stereo_width, dna),
+            'gravitational_lensing': lambda: pp.apply_gravitational_lensing_custom(img_np, t_eff, weight, sub_bass, beat_energy, dna),
+            'acid_curl_fluid': lambda: pp.apply_acid_curl_fluid_custom(img_np, t_eff, weight, roughness, harmonic, dna),
+            'cyber_wireframe_lidar': lambda: pp.apply_cyber_wireframe_lidar_custom(img_np, t_eff, weight, percussive, roughness, dna),
+            'sine_terrain_displacement': lambda: pp.apply_sine_terrain_displacement_custom(img_np, t_eff, weight, sub_bass, chord_hue, dna),
+            'quantum_tunneling': lambda: pp.apply_quantum_tunneling_custom(img_np, t_eff, weight, roughness, arousal, dna),
+            'prismatic_refraction_prism': lambda: pp.apply_prismatic_refraction_prism_custom(img_np, t_eff, weight, ethereal, chord_brightness, dna),
+            'magnetic_field_lines': lambda: pp.apply_magnetic_field_lines_custom(img_np, t_eff, weight, sub_bass, percussive, dna),
+            # ── Row 1~7 經典算子 (variant 由基因組鎖定) ──
+            'turing_pattern': lambda: pp.apply_turing_pattern_custom(img_np, t_eff, weight, ethereal, is_beat, var_idx),
+            'clifford_torus': lambda: pp.apply_clifford_torus_warp_custom(img_np, t_eff, weight, stereo_width, sub_bass, var_idx),
+            'sedimentation': lambda: pp.apply_sedimentation_custom(img_np, t_eff, sub_bass, ethereal, weight, 0.0, var_idx),
+            'volumetric_caustics': lambda: pp.apply_volumetric_caustics_custom(img_np, t_eff, weight, ethereal, chord_brightness, chord_hue, var_idx),
+            'holographic_moire': lambda: pp.apply_holographic_moire_custom(img_np, t_eff, weight, percussive, chord_hue, is_beat, var_idx),
+            'lens_defocus': lambda: pp.apply_lens_defocus_custom(img_np, weight, lowpass, ethereal, is_beat, var_idx),
+            'glow_illumination': lambda: pp.apply_glow_illumination_custom(img_np, t_eff, weight, sub_bass, percussive, var_idx),
+            'kuwahara_paint': lambda: pp.apply_kuwahara_paint_custom(img_np, t_eff, weight, roughness, ethereal, var_idx),
+            'latent_hallucination': lambda: pp.apply_latent_hallucination_custom(img_np, t_eff, weight, harmonic, chord_brightness, var_idx),
+            'temporal_feedback': lambda: pp.apply_temporal_feedback_custom(img_np, t_eff, weight, ethereal, roughness, chord_name, var_idx),
+            'kaleidoscope': lambda: pp.apply_kaleidoscope_custom(img_np, t_eff, weight, sub_bass, beat_energy, is_beat, k_off, var_idx),
+            'voronoi_shatter': lambda: pp.apply_voronoi_shatter_custom(img_np, t_eff, weight, sub_bass, beat_energy, is_beat, var_idx),
+            'tape_head_drag': lambda: pp.apply_tape_head_drag_custom(img_np, t_eff, weight, sub_bass, percussive, is_beat, var_idx),
+            'hologram_glitch': lambda: pp.apply_hologram_glitch_custom(img_np, t_eff, weight, audio_feats, is_beat, var_idx),
+        }
+        fn = dispatch.get(fx_name)
+        if fn is None:
+            return img_np
+        try:
+            out = fn()
+            if isinstance(out, np.ndarray) and out.shape == img_np.shape:
+                return out
+            return img_np
+        except Exception as e:
+            logger.debug(f"Pure-FX operator {fx_name} failed: {e}")
+            return img_np
+
+    def render_frame(self, w: int = 1280, h: int = 720, t: float = 0.0,
+                     is_beat: bool = False, beat_energy: float = 0.4,
+                     audio_feats: Optional[Dict[str, Any]] = None,
+                     section_name: str = 'Verse') -> np.ndarray:
+        """
+        從虛無自激生成單幀 RGB uint8 畫面 (h, w, 3)
+        當掛載 PureFXUnifiedDirectorBridge 時，由三大導演系統 (L1 宏觀作者腦 × L2 微觀動態編舞家 × L3 時間雕刻師)
+        聯合接管：12音 OKLCH 色盤耦合、Anti-Troxler 微動波、同胚算子 6~12s 跨鏡漸變與光學鏡頭調度。
+        """
+        feats = dict(audio_feats) if isinstance(audio_feats, dict) else {}
+        feats.setdefault('sub_bass', 0.52 + 0.25 * math.sin(t * 0.4))
+        feats.setdefault('harmonic', 0.58 + 0.22 * math.cos(t * 0.31))
+        feats.setdefault('ethereal', 0.65 + 0.20 * math.sin(t * 0.23))
+        feats.setdefault('percussive', beat_energy if is_beat else 0.18)
+        feats.setdefault('roughness', 0.22)
+        feats.setdefault('stereo_width', 0.75)
+        feats.setdefault('centroid', 0.48)
+        feats.setdefault('chord_brightness', 0.55)
+        feats['beat_energy'] = float(beat_energy)
+
+        d_state = None
+        if self.director_bridge is not None:
+            d_state = self.director_bridge.evaluate_frame(t, feats, fallback_section=section_name)
+            section_name = str(d_state.get('section_name', section_name))
+            feats['chronos_palette_rgb'] = d_state.get('chronos_palette_rgb')
+            feats['anti_troxler_hz'] = d_state.get('anti_troxler_hz', 0.35)
+            feats['u_tension'] = d_state.get('u_tension', 0.3)
+            feats['u_chaos'] = d_state.get('u_chaos', 0.2)
+            feats['u_sublime'] = d_state.get('u_sublime', 0.6)
+
+        kappa = float(np.clip(self.params.get('time_dilation', 0.06), 0.01, 1.5))
+        if d_state is not None:
+            kappa = float(np.clip(kappa * float(d_state.get('time_dilation_mult', 1.0)), 0.01, 1.6))
+        t_eff = t * max(0.32, kappa * 4.5) if self.mode == 'ambient' else t * max(0.35, kappa)
+
+        # 1. 初值光場激勵層 (Tier-0 Acoustic Excitation：基因組 × L3 Chronos 12音色盤 × Anti-Troxler 波)
+        exc_src = self.genome_excitation if self.genome_excitation is not None else self.excitation
+        seed_frame = exc_src.generate(
+            w, h, t_eff, feats,
+            excitation_gain=float(self.params.get('excitation_luminance', 0.75))
+        )
+
+        # 若反饋緩衝已存在，將初值種子與上一幀反饋融合為當前基底，賦予時空連續記憶
+        if self.governor.feedback_buffer is not None and self.governor.feedback_buffer.shape == seed_frame.shape and cv2 is not None:
+            fb_mix = float(np.clip(self.params.get('feedback_persistence', 0.65) * 0.5, 0.1, 0.65))
+            work_frame = cv2.addWeighted(seed_frame, 1.0 - fb_mix, self.governor.feedback_buffer, fb_mix, 0)
+        else:
+            work_frame = seed_frame.copy()
+
+        self.post_processor.time_displacement_buffer.push(work_frame)
+
+        # 2. 3D 體積粒子與流體 + 6-DOF 電影攝影機 + 五層體積燈光系統與自組織算子棧
+        depth_mult = float(self.params.get('fluid_morph_depth', 0.80))
+        if d_state is not None and d_state.get('active_operators'):
+            active_ops = d_state['active_operators']
+            fx_stack = [op_name for op_name, _ in active_ops]
+            weights = [float(np.clip(w_val * (depth_mult / 0.80), 0.05, 1.45)) for _, w_val in active_ops]
+        else:
+            fx_stack = self.current_fx_stack(section_name)
+            if self.genome is not None:
+                weights = self.genome.tidal_weights(
+                    t, len(fx_stack), feats, depth=depth_mult,
+                    is_beat=is_beat, beat_energy=beat_energy
+                )
+            else:
+                weights = self._compute_tidal_weights(t, feats, is_beat, beat_energy)
+            active_ops = list(zip(fx_stack, weights))
+
+        # 2A. 渲染 3D 體積流體切層 × 3D 力場微粒雲 × 6-DOF 電影攝影機 × 五大原生美學範式
+        if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine is not None:
+            if self.genome is not None:
+                pal_3d = self.genome.palette_rgb(t_eff)
+                if isinstance(feats.get('chronos_palette_rgb'), np.ndarray) and feats['chronos_palette_rgb'].shape == pal_3d.shape:
+                    pal_3d = pal_3d * 0.85 + feats['chronos_palette_rgb'] * 0.15
+            elif isinstance(feats.get('chronos_palette_rgb'), np.ndarray):
+                pal_3d = feats['chronos_palette_rgb']
+            else:
+                pal_3d = np.array([[24, 38, 68], [58, 96, 142], [135, 185, 220], [210, 228, 245]], dtype=np.float32)
+
+            feats['asset_presence_mode'] = str(self.params.get('asset_presence_mode', 'pure_field'))
+            feats['time_dilation'] = float(self.params.get('time_dilation', 0.06))
+            vol_3d_frame = self.volumetric_3d_engine.render_3d_scene(
+                w=w,
+                h=h,
+                t=t,
+                t_eff=t_eff,
+                d_state=d_state,
+                audio_feats=feats,
+                fx_stack=fx_stack,
+                palette_rgb=pal_3d,
+                genome=self.genome,
+                particle_density=float(self.params.get('particle_density', 0.65)),
+            )
+            if cv2 is not None:
+                # Ambient 模式 100% 採用純淨 3D 連續大氣流體範式畫面，徹底阻絕 2D seed_frame 的圖靈阿米巴綠圈污染！
+                vol_mix = 1.00 if self.mode == 'ambient' else 0.84
+                work_frame = vol_3d_frame if vol_mix >= 0.999 else cv2.addWeighted(vol_3d_frame, vol_mix, seed_frame, 1.0 - vol_mix, 0)
+            else:
+                work_frame = vol_3d_frame
+
+        # 2B. 僅在 Ambient 模式下施加極輕柔的 Kuwahara 絲綢油畫流或雙折射光學微調（徹底排除 jfa_geodesic_contour 等產生等高線圈的算子）
+        if self.mode == 'ambient' and hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine is not None:
+            SAFE_AMBIENT_3D_OPS = {
+                'anisotropic_kuwahara_flow', 'schlieren_thermal_refraction',
+                'prismatic_refraction_prism', 'birefringence_stress_glass'
+            }
+            for idx, (fx_name, w_i) in enumerate(zip(fx_stack[:2], weights[:2])):
+                if fx_name in SAFE_AMBIENT_3D_OPS:
+                    coat_w = w_i * 0.10
+                    work_frame = self._apply_single_operator(
+                        fx_name, work_frame, t_eff, coat_w, feats, idx,
+                        section_name=section_name, is_beat=is_beat
+                    )
+        else:
+            for idx, (fx_name, w_i) in enumerate(zip(fx_stack, weights)):
+                coat_w = w_i * 0.50
+                work_frame = self._apply_single_operator(
+                    fx_name, work_frame, t_eff, coat_w, feats, idx,
+                    section_name=section_name, is_beat=is_beat
+                )
+
+        # 3. 粒子流體形態點綴層 (AudioParticleFluidEngine 輔助微塵)
+        part_density = float(self.params.get('particle_density', 0.55))
+        if part_density > 0.05 and self.mode == 'kinetic':
+            p_beat = is_beat
+            p_energy = beat_energy
+            work_frame = self.particle_engine.update_and_render(
+                work_frame, t_eff, p_beat, p_energy,
+                audio_feats=feats, section_name=section_name
+            )
+
+        # 4. 控制論亮度自動增益調節器 (保持深邃絲絨黑位，防止 AGC 把暗部提亮成灰霧)
+        if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine is not None:
+            min_luma_override = 0.012 if self.mode == 'ambient' else 0.035
+            regulated = self.governor.step(
+                work_frame, work_frame,
+                persistence=0.03 if self.mode == 'ambient' else 0.12,
+                zoom_rate=0.0,
+                rot_deg=0.0,
+                min_luma_override=min_luma_override
+            )
+        else:
+            zoom_r = 0.0025 if self.mode == 'ambient' else (0.008 + 0.012 * beat_energy)
+            rot_d = math.sin(t_eff * 0.4) * (0.08 if self.mode == 'ambient' else 0.45)
+            if self.genome is not None:
+                g = self.genome
+                zoom_r = g.zoom_rate * (1.0 if self.mode == 'ambient' else (0.7 + 0.8 * beat_energy))
+                rot_d = g.rot_sign * g.rot_amp * math.sin(t_eff * g.lfo_freqs[0] * 2.0 + g.lfo_phases[0])
+            regulated = self.governor.step(
+                work_frame, seed_frame,
+                persistence=float(self.params.get('feedback_persistence', 0.65)),
+                zoom_rate=zoom_r,
+                rot_deg=rot_d
+            )
+
+        # 5. OKLab 感知色度軟箝位與 ITU-R BT.1702 光敏安全防護 (3D 體積母體引擎已內建保彩型 ACES，跳過 1/4 降採樣壓色以維持 1:1 刀鋒銳利度與寶石色彩)
+        if self.mode == 'ambient' and self.volumetric_3d_engine is None:
+            chroma_lim = float(np.clip(max(0.185, self.params.get('chroma_ceiling', 0.185)), 0.08, 0.22))
+            # 在 1/4 解析度計算色度壓制差值再上採樣或直接處理，保持極速
+            if w > 960 and cv2 is not None:
+                sw_c, sh_c = w // 4, h // 4
+                small_reg = cv2.resize(regulated, (sw_c, sh_c), interpolation=cv2.INTER_AREA)
+                small_lim = apply_ambient_perceptual_chroma_limiter(
+                    small_reg, chroma_limit=chroma_lim, highlight_rolloff=0.86
+                )
+                diff_up = cv2.resize(
+                    small_lim.astype(np.int16) - small_reg.astype(np.int16),
+                    (w, h), interpolation=cv2.INTER_LINEAR
+                )
+                regulated = np.clip(regulated.astype(np.int16) + diff_up, 0, 255).astype(np.uint8)
+            else:
+                regulated = apply_ambient_perceptual_chroma_limiter(
+                    regulated, chroma_limit=chroma_lim, highlight_rolloff=0.86
+                )
+
+        # 5.5 ArtDirectorSentinel 閉環微調實際像素消費 (shadow_boost / soft_knee_factor)
+        shadow_boost = float(self.params.get('shadow_boost', 0.0))
+        soft_knee = float(self.params.get('soft_knee_factor', 0.90))
+        if shadow_boost > 1e-4 or soft_knee > 0.92:
+            img_f = regulated.astype(np.float32) / 255.0
+            if shadow_boost > 1e-4:
+                # 暗部微光提拉：僅針對暗部 (1 - img_f)^2 溫和補光，保護亮部層次
+                img_f = img_f + shadow_boost * ((1.0 - img_f) ** 2) * 0.45
+            if soft_knee > 0.92:
+                # 高光軟膝壓縮：壓抑爆白區域而不死灰
+                knee = 0.72
+                over = np.maximum(0.0, img_f - knee)
+                img_f = np.where(
+                    img_f > knee,
+                    knee + over / (1.0 + over * (soft_knee - 0.85) * 2.5),
+                    img_f,
+                )
+            regulated = np.clip(img_f * 255.0, 0.0, 255.0).astype(np.uint8)
+
+        safe_out = self.safety_limiter.process(regulated)
+        safety_info = self.safety_limiter.get_safety_telemetry()
+
+        # SOTA STBN 時空藍雜訊防斷層抖動 (PureFX 4K 輸出前最終防暗場 Banding)
+        try:
+            from color_pipeline_sota import SpatiotemporalBlueNoiseDitherer
+            if not hasattr(self, '_stbn_ditherer') or self._stbn_ditherer is None:
+                self._stbn_ditherer = SpatiotemporalBlueNoiseDitherer(tile_size=64, seed=2026)
+                self._stbn_frame_idx = 0
+            self._stbn_frame_idx += 1
+            if safe_out is not None and safe_out.ndim == 3 and safe_out.shape[2] >= 3:
+                rgb_f = safe_out[:, :, :3].astype(np.float32) / 255.0
+                safe_out = safe_out.copy()
+                safe_out[:, :, :3] = self._stbn_ditherer.quantize_srgb_to_uint8(
+                    rgb_f,
+                    frame_idx=self._stbn_frame_idx,
+                    dither_strength=0.65,
+                )
+        except Exception:
+            pass
+
+        self.last_telemetry = {
+            'preset_id': self.preset_id,
+            'mode': self.mode,
+            'luma_mean': round(self.governor.last_luma_mean, 4),
+            'agc_gain': round(self.governor.last_agc_gain, 3),
+            'active_fx': fx_stack,
+            'weights': [round(w_val, 3) for w_val in weights],
+            'hazard_score': round(float(safety_info.get('hazard_score', 0.0)), 4),
+            'safety_status': safety_info.get('status', 'SAFE'),
+            'genome_id': self.genome.genome_id if self.genome is not None else None,
+            'section': section_name,
+            # 🎬 三大導演系統合流遙測指標
+            'auteur_theme': d_state.get('auteur_theme') if d_state else None,
+            'chronos_motif': d_state.get('chronos_motif') if d_state else None,
+            'dialectical_stage': d_state.get('dialectical_stage') if d_state else None,
+            'murch_score': d_state.get('murch_score') if d_state else None,
+            'cut_style': d_state.get('cut_style') if d_state else None,
+            'in_homeomorphic_transition': d_state.get('in_homeomorphic_transition', False) if d_state else False,
+            'transition_progress': d_state.get('transition_progress', 0.0) if d_state else 0.0,
+            'u_tension': d_state.get('u_tension') if d_state else None,
+            'u_chaos': d_state.get('u_chaos') if d_state else None,
+            'u_sublime': d_state.get('u_sublime') if d_state else None,
+            'anti_troxler_hz': d_state.get('anti_troxler_hz') if d_state else None,
+            # 🎥 3D 體積粒子/流體 × 6-DOF 攝影機 × 五層體積燈光 × 六大世界母體遙測
+            'world_matrix': self.volumetric_3d_engine.last_telemetry.get('world_matrix') if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine else None,
+            'world_matrix_title': self.volumetric_3d_engine.last_telemetry.get('world_matrix_title') if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine else None,
+            'particle_morphology': self.volumetric_3d_engine.last_telemetry.get('particle_morphology') if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine else None,
+            'optical_halo': self.volumetric_3d_engine.last_telemetry.get('optical_halo') if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine else None,
+            'volumetric_3d': dict(self.volumetric_3d_engine.last_telemetry) if hasattr(self, 'volumetric_3d_engine') and self.volumetric_3d_engine else {},
+        }
+        return safe_out
+
+    def render_pil_frame(self, w: int = 1280, h: int = 720, t: float = 0.0,
+                         is_beat: bool = False, beat_energy: float = 0.4,
+                         audio_feats: Optional[Dict[str, Any]] = None,
+                         section_name: str = 'Verse') -> Image.Image:
+        rgb_np = self.render_frame(w, h, t, is_beat, beat_energy, audio_feats, section_name)
+        return Image.fromarray(rgb_np, "RGB").convert("RGBA")

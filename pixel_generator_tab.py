@@ -14,13 +14,13 @@ from PIL import Image, ImageDraw
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QComboBox, QSlider, QCheckBox, QFileDialog, QMessageBox, QDialog,
-    QScrollArea, QFrame, QListView, QSizePolicy, QTextEdit, QSplitter,
+    QScrollArea, QFrame, QListView, QTextEdit, QSplitter,
     QGroupBox, QProgressDialog
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEngineSettings, QWebEnginePage
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal, pyqtSlot, QThread
-from PyQt6.QtGui import QColor, QFont, QImage, QPixmap, QTextCursor
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal, QThread
+from PyQt6.QtGui import QTextCursor
 
 from pixel_ai_engine import PixelAIEngine
 
@@ -1425,8 +1425,8 @@ def render_pixel_shader_thumbnail(pil_img: Image.Image, grid_val=12, dither_mode
         b8_tiled = np.tile(_BAYER_8_THUMB, (height // 8 + 1, width // 8 + 1))[:height, :width]
         lum = np.clip(lum + (b8_tiled - 0.5) * 0.38, 0.0, 1.0)
     elif dither_mode == 3:
-        np.random.seed(42)
-        noise = np.random.rand(height, width).astype(np.float32)
+        rng = np.random.default_rng(42)
+        noise = rng.random((height, width), dtype=np.float32)
         lum = np.clip(lum + (noise - 0.5) * 0.45, 0.0, 1.0)
     elif dither_mode == 4:
         lx = (x_coords % active_grid) / float(active_grid) - 0.5
@@ -2325,6 +2325,7 @@ class PixelModuleGeneratorTab(QWidget):
             "grid_size": grid_map.get(self.grid_combo.currentIndex(), 12),
             "style_mode_idx": self.style_mode_combo.currentIndex(),
             "palette_idx": self.palette_combo.currentIndex(),
+            "custom_ai_palette": getattr(self, "custom_ai_palette", None),
             "smart_diversity": self.cb_smart_diversity.isChecked(),
             "crt": True,
             "chromatic": 0.4,
@@ -2447,6 +2448,7 @@ class PixelModuleGeneratorTab(QWidget):
         self.main_pal_worker.start()
 
     def _on_main_palette_ready(self, pal_data: dict):
+        self.custom_ai_palette = [pal_data.get(f"color{i}") for i in range(1, 5)]
         self.palette_combo.setCurrentIndex(17) # Custom K-Means/AI slot
         name = pal_data.get("name", "AI Custom Palette")
         self.lbl_ai_status.setText(f"✅ AI 已生成原創調色盤: 『{name}』")

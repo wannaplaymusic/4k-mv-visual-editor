@@ -91,6 +91,8 @@ class AmbientCognitiveDirectorBridge:
         self.ssm_analyzer = AmbientAcousticSSMAnalyzer()
 
         self.current_trio = VisualPolyphonyTrio()
+        self.prev_trio: Optional[VisualPolyphonyTrio] = None
+        self.next_trio: Optional[VisualPolyphonyTrio] = None
         self.shot_start_time = 0.0
         self.current_shot_duration = 35.0
         self.in_cross_dissolve = False
@@ -172,15 +174,18 @@ class AmbientCognitiveDirectorBridge:
         elapsed_in_shot = current_time - self.shot_start_time
 
         if not self.in_cross_dissolve:
-            # 當鏡頭已持續 25 秒以上，且出現質地演進奇異點 (novelty > 0.40) 或超時強制輪轉
+            # 當鏡頭已持續 25 秒以上，且出現質地演進奇異點 (novelty > 0.35) 或超時強制輪轉
             if (elapsed_in_shot >= self.current_shot_duration and novelty > 0.35) or (elapsed_in_shot >= self.current_shot_duration * 1.5):
                 self.in_cross_dissolve = True
                 self.dissolve_start_time = current_time
                 self.dissolve_duration = 8.0 # 8 秒深度同胚融鏡
-                
-                # 計算新種子並策展下一個三層複調
+
+                # 雙緩衝隔離：保留 prev_trio，先將新策展暫存於 next_trio，待融鏡完成再提交至 current_trio
+                self.prev_trio = self.current_trio
                 new_seed = (audio_seed ^ int(current_time * 100)) & 0xFFFFFFFF
-                self._curate_next_polyphony_trio(seed=new_seed)
+                staged_trio = self._curate_next_polyphony_trio(seed=new_seed)
+                self.next_trio = staged_trio
+                self.current_trio = self.prev_trio
 
         # 同胚交叉溶解進度計算
         dissolve_progress = 0.0
@@ -189,9 +194,13 @@ class AmbientCognitiveDirectorBridge:
             if d_elapsed >= self.dissolve_duration:
                 self.in_cross_dissolve = False
                 self.shot_start_time = current_time
+                if self.next_trio is not None:
+                    self.current_trio = self.next_trio
+                self.prev_trio = None
+                self.next_trio = None
                 dissolve_progress = 1.0
             else:
-                d_norm = d_elapsed / self.dissolve_duration
+                d_norm = max(0.0, min(1.0, d_elapsed / max(1e-6, self.dissolve_duration)))
                 # Smoothstep 慢速過渡
                 dissolve_progress = d_norm * d_norm * (3.0 - 2.0 * d_norm)
 
@@ -261,7 +270,9 @@ class AmbientCognitiveDirectorBridge:
                 "current_shot_duration": self.current_shot_duration,
                 "in_cross_dissolve": self.in_cross_dissolve,
                 "dissolve_progress": round(dissolve_progress, 4),
-                "acoustic_novelty": round(novelty, 3)
+                "acoustic_novelty": round(novelty, 3),
+                "prev_motif_id": self.prev_trio.motif_id if self.prev_trio else None,
+                "next_motif_id": self.next_trio.motif_id if self.next_trio else None,
             },
             "intent_log": self.director_intent_log,
             "uniforms_32d": uniforms,

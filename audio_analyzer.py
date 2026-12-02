@@ -6,7 +6,7 @@ import hashlib
 import queue
 import threading
 import colorsys
-from typing import Dict, List, Tuple, Optional, Union
+from typing import Dict, List, Tuple, Optional
 
 import numpy as np
 from scipy import signal
@@ -50,12 +50,6 @@ def oklab_to_srgb(L: float, a: float, b: float) -> Tuple[int, int, int]:
         return int(round(c * 255.0))
 
     return gamma_correct(r), gamma_correct(g), gamma_correct(b_out)
-
-
-def hsl_to_hex(h_deg: float, s_pct: float, l_pct: float) -> str:
-    """向後相容之標準 HSL 轉 Hex 輔助函數"""
-    r, g, b = colorsys.hls_to_rgb(float(h_deg) / 360.0, float(l_pct), float(s_pct))
-    return f"#{int(r * 255.999):02x}{int(g * 255.999):02x}{int(b * 255.999):02x}"
 
 
 class AdvancedProceduralPalette:
@@ -134,60 +128,6 @@ class AdvancedProceduralPalette:
         hue_deg = math.degrees(math.atan2(b, a)) % 360.0
         sat_proxy = float(np.clip(math.hypot(a, b) * 3.5, 0.0, 1.0))
         return float(hue_deg), sat_proxy, hex_color
-
-    def get_chord_color(self, root_idx: int, quality_type: str = 'major') -> Tuple[float, float, float]:
-        """相容舊版 ProceduralPaletteGenerator 接口: 返回 (hue, saturation, quality_factor)"""
-        hue, sat, _ = self.get_color(root_idx, quality_type)
-        q_fac = 0.9 if quality_type == 'major' else (0.6 if quality_type == 'minor' else 0.4)
-        return hue, sat, q_fac
-
-
-# 向下相容 Alias
-ProceduralPaletteGenerator = AdvancedProceduralPalette
-
-
-def parse_chord_name(chord_name: str, palette_gen: Optional[AdvancedProceduralPalette] = None) -> Tuple[int, str, float, float, float]:
-    """解析和弦字串並映射色彩與品質 (向下相容)"""
-    if chord_name == "N.C." or not chord_name:
-        return 0, 'major', 0.0, 0.0, 0.5
-    
-    if chord_name.startswith(tuple(PITCH_CLASSES)):
-        if len(chord_name) >= 2 and chord_name[1] == '#':
-            root = chord_name[:2]
-            quality = chord_name[2:]
-        else:
-            root = chord_name[:1]
-            quality = chord_name[1:]
-    else:
-        return 0, 'major', 0.0, 0.0, 0.5
-
-    try:
-        root_idx = PITCH_CLASSES.index(root)
-    except ValueError:
-        return 0, 'major', 0.0, 0.0, 0.5
-    
-    if quality in ('', 'maj'):
-        quality_type, default_sat, default_q = 'major', 0.95, 0.8
-    elif quality == 'm':
-        quality_type, default_sat, default_q = 'minor', 0.45, 0.5
-    elif quality == '7':
-        quality_type, default_sat, default_q = 'dominant', 0.85, 0.75
-    elif quality == 'aug':
-        quality_type, default_sat, default_q = 'augmented', 1.0, 0.95
-    elif quality == 'dim':
-        quality_type, default_sat, default_q = 'diminished', 0.30, 0.35
-    else:
-        quality_type, default_sat, default_q = 'major', 0.95, 0.8
-
-    if palette_gen is not None:
-        hue, sat, _ = palette_gen.get_color(root_idx, quality_type)
-        quality_factor = default_q
-    else:
-        hue = ((root_idx * 7) % 12) * 30.0
-        sat = default_sat
-        quality_factor = default_q
-        
-    return root_idx, quality_type, float(hue), float(sat), float(quality_factor)
 
 
 # =====================================================================
@@ -528,17 +468,24 @@ class AudioBeatDetector:
 
         sub_energy = np.sum(S_mag[masks['sub'], :], axis=0) if np.any(masks['sub']) else np.zeros(S_mag.shape[1])
         bass_energy = np.sum(S_mag[masks['bass'], :], axis=0) if np.any(masks['bass']) else np.zeros(S_mag.shape[1])
+        low_mid_energy = np.sum(S_mag[masks['low_mid'], :], axis=0) if np.any(masks['low_mid']) else np.zeros(S_mag.shape[1])
         mid_energy = np.sum(S_mag[masks['mid'], :], axis=0) if np.any(masks['mid']) else np.zeros(S_mag.shape[1])
         high_energy = np.sum(S_mag[masks['high'], :], axis=0) if np.any(masks['high']) else np.zeros(S_mag.shape[1])
         total_energy_per_frame = total_energy_raw
 
-        # 平滑濾波與標準化
+        # 平滑濾波與標準化 (防止全靜音被 1e-5 基底放大成 1.0)
         box = np.ones(5) / 5.0
-        sub_norm = np.convolve(sub_energy / (np.max(sub_energy) + 1e-8), box, mode='same')
-        bass_norm = np.convolve(bass_energy / (np.max(bass_energy) + 1e-8), box, mode='same')
-        mid_norm = np.convolve(mid_energy / (np.max(mid_energy) + 1e-8), box, mode='same')
-        high_norm = np.convolve(high_energy / (np.max(high_energy) + 1e-8), box, mode='same')
-        total_energy_norm = np.convolve(total_energy_per_frame / (np.max(total_energy_per_frame) + 1e-8), box, mode='same')
+        is_silent_audio = float(np.max(S_mag)) < 1e-4
+        if is_silent_audio:
+            zero_env = np.zeros(S_mag.shape[1], dtype=np.float32)
+            sub_norm = bass_norm = low_mid_norm = mid_norm = high_norm = total_energy_norm = zero_env
+        else:
+            sub_norm = np.convolve(sub_energy / (np.max(sub_energy) + 1e-8), box, mode='same')
+            bass_norm = np.convolve(bass_energy / (np.max(bass_energy) + 1e-8), box, mode='same')
+            low_mid_norm = np.convolve(low_mid_energy / (np.max(low_mid_energy) + 1e-8), box, mode='same')
+            mid_norm = np.convolve(mid_energy / (np.max(mid_energy) + 1e-8), box, mode='same')
+            high_norm = np.convolve(high_energy / (np.max(high_energy) + 1e-8), box, mode='same')
+            total_energy_norm = np.convolve(total_energy_per_frame / (np.max(total_energy_per_frame) + 1e-8), box, mode='same')
 
         # 6. HPSS 諧波與打擊分離
         y_harm, y_perc = librosa.effects.hpss(y, margin=(1.2, 2.0))
@@ -547,13 +494,14 @@ class AudioBeatDetector:
         p_rms = np.pad(p_rms, (0, max(0, S_mag.shape[1] - len(p_rms))), 'edge')[:S_mag.shape[1]]
         h_rms = np.pad(h_rms, (0, max(0, S_mag.shape[1] - len(h_rms))), 'edge')[:S_mag.shape[1]]
         
-        percussive_smooth = np.convolve(p_rms / (np.max(p_rms) + 1e-8), box, mode='same')
-        harmonic_smooth = np.convolve(h_rms / (np.max(h_rms) + 1e-8), box, mode='same')
+        hp_ref = max(float(np.max(p_rms)), float(np.max(h_rms)), 1e-8)
+        percussive_smooth = np.convolve(p_rms / hp_ref, box, mode='same')
+        harmonic_smooth = np.convolve(h_rms / hp_ref, box, mode='same')
 
-        # 6.5 神經與高保真物理 4-Stem 音軌分離 (Drums, Bass, Vocals, Other)
+        # 6.5 神經與高保真物理 4-Stem 音軌分離 (Drums, Bass, Vocals, Other) — 直接復用已算好的 HPSS 結果
         stem_separator = AudioStemSeparator()
         try:
-            stems_dict = stem_separator.separate(y, sr=sr, hop_length=hop_length)
+            stems_dict = stem_separator.separate(y, sr=sr, hop_length=hop_length, y_harm=y_harm, y_perc=y_perc)
             target_n_frames = S_mag.shape[1]
             def _align_stem_env(env_arr):
                 if len(env_arr) == target_n_frames:
@@ -609,10 +557,10 @@ class AudioBeatDetector:
             for i in range(64)
         ])
 
-        # 10. 聲學物理特性元數據 (Acoustic Meta)
-        spectral_centroid_arr = librosa.feature.spectral_centroid(y=y, sr=sr, hop_length=hop_length)[0]
+        # 10. 聲學物理特性元數據 (Acoustic Meta) — 複用 S_mag 避免重複 STFT
+        spectral_centroid_arr = librosa.feature.spectral_centroid(S=S_mag, sr=sr, n_fft=n_fft, hop_length=hop_length)[0]
         spectral_centroid_mean = float(np.mean(spectral_centroid_arr))
-        spectral_flatness_arr = librosa.feature.spectral_flatness(y=y, hop_length=hop_length)[0]
+        spectral_flatness_arr = librosa.feature.spectral_flatness(S=S_mag, n_fft=n_fft, hop_length=hop_length)[0]
         spectral_flatness_mean = float(np.mean(spectral_flatness_arr))
         zcr_mean = float(np.mean(librosa.feature.zero_crossing_rate(y=y, hop_length=hop_length)))
 
@@ -660,13 +608,22 @@ class AudioBeatDetector:
             if 60.0 <= bpm <= 95.0:
                 should_double_bpm = True
 
-        # 自適應校準 BPM (消除八度誤差)
+        # 自適應校準 BPM (消除八度誤差，並同步倍頻補拍 / 半頻減拍 beat_times)
         if should_double_bpm:
             logger.info(f"🔄 [MIR Octave Correction] 偵測到半頻誤差 (Half-time: {bpm:.1f} BPM -> 真正速度: {bpm*2.0:.1f} BPM)")
             bpm = bpm * 2.0
+            if len(beat_times) >= 2:
+                expanded_beats = []
+                for idx_b in range(len(beat_times) - 1):
+                    expanded_beats.append(beat_times[idx_b])
+                    expanded_beats.append(0.5 * (beat_times[idx_b] + beat_times[idx_b + 1]))
+                expanded_beats.append(beat_times[-1])
+                beat_times = expanded_beats
         elif should_half_bpm:
             logger.info(f"🔄 [MIR Octave Correction] 偵測到倍頻誤差 (Double-time: {bpm:.1f} BPM -> 真正速度: {bpm/2.0:.1f} BPM)")
             bpm = bpm / 2.0
+            if len(beat_times) >= 2:
+                beat_times = beat_times[::2]
 
         acoustic_meta = {
             'total_energy': float(np.mean(total_energy_norm)),
@@ -778,10 +735,12 @@ class AudioBeatDetector:
             'times': times,
             'sub_bass_ratio': [float(v) for v in sub_norm],
             'bass_ratio': [float(v) for v in bass_norm],
+            'low_mid_ratio': [float(v) for v in low_mid_norm],
             'mid_ratio': [float(v) for v in mid_norm],
             'high_ratio': [float(v) for v in high_norm],
             'sub_bass': [float(v) for v in sub_norm],
             'bass': [float(v) for v in bass_norm],
+            'low_mid': [float(v) for v in low_mid_norm],
             'mid': [float(v) for v in mid_norm],
             'high': [float(v) for v in high_norm],
             # 4-Stem 獨立軌道包絡 (直通幾何與粒子系統)
@@ -1356,3 +1315,78 @@ class AudioAnalyzer:
             self.y = np.zeros(int(self.duration * 22050), dtype=np.float32)
             self.sr = 22050
         return self.result
+
+    def get_features_at_time(self, t_sec: float) -> dict:
+        """依時間點從已分析的結果內插提取聲學特徵 (供 VirtualAudioDeck 使用，優先讀取 filter_dynamics)"""
+        if not self.result:
+            return {
+                'sub_bass': 0.2, 'bass': 0.2, 'low_mid': 0.2, 'mid': 0.2, 'high': 0.2,
+                'energy': 0.2, 'is_beat': False, 'drums': 0.2, 'vocals': 0.2,
+                'stem_bass': 0.2, 'other': 0.2, 'chord': 'N.C.', 'bpm': self.bpm
+            }
+
+        fd = self.result.get('filter_dynamics')
+        if not isinstance(fd, dict):
+            fd = {}
+
+        times = fd.get('times') or self.result.get('times', [])
+        if not times:
+            return {
+                'sub_bass': 0.2, 'bass': 0.2, 'low_mid': 0.2, 'mid': 0.2, 'high': 0.2,
+                'energy': 0.2, 'is_beat': False, 'drums': 0.2, 'vocals': 0.2,
+                'stem_bass': 0.2, 'other': 0.2, 'chord': 'N.C.', 'bpm': self.bpm
+            }
+
+        import bisect
+        idx = bisect.bisect_right(times, t_sec) - 1
+        idx = max(0, min(idx, len(times) - 1))
+        next_idx = min(idx + 1, len(times) - 1)
+        alpha = 0.0
+        if next_idx > idx and times[next_idx] > times[idx]:
+            alpha = max(0.0, min(1.0, (t_sec - times[idx]) / (times[next_idx] - times[idx])))
+
+        def _interp(keys, default: float = 0.2) -> float:
+            if isinstance(keys, str):
+                keys = (keys,)
+            arr = None
+            for k in keys:
+                cand = fd.get(k)
+                if cand is None or len(cand) == 0:
+                    cand = self.result.get(k)
+                if cand is not None and len(cand) > 0:
+                    arr = cand
+                    break
+            if arr is None:
+                return default
+            v0 = float(arr[min(idx, len(arr) - 1)])
+            v1 = float(arr[min(next_idx, len(arr) - 1)])
+            return v0 + (v1 - v0) * alpha
+
+        beats = self.result.get('beat_timestamps') or fd.get('beat_timestamps') or self.result.get('beats', [])
+        is_beat = False
+        if beats:
+            b_idx = bisect.bisect_left(beats, t_sec)
+            if b_idx < len(beats) and abs(beats[b_idx] - t_sec) < 0.05:
+                is_beat = True
+            elif b_idx > 0 and abs(beats[b_idx - 1] - t_sec) < 0.05:
+                is_beat = True
+
+        chords = fd.get('chord_name') or self.result.get('chords', [])
+        chord = chords[min(idx, len(chords) - 1)] if chords else 'N.C.'
+
+        bass_val = _interp(('bass', 'bass_ratio', 'bass_energy'), 0.2)
+        return {
+            'sub_bass': _interp(('sub_bass', 'sub_bass_ratio'), 0.2),
+            'bass': bass_val,
+            'low_mid': _interp(('low_mid', 'low_mid_ratio'), bass_val),
+            'mid': _interp(('mid', 'mid_ratio', 'mid_energy'), 0.2),
+            'high': _interp(('high', 'high_ratio', 'high_energy'), 0.2),
+            'energy': _interp(('total_energy', 'energy'), bass_val),
+            'is_beat': is_beat,
+            'drums': _interp('drums', 0.2),
+            'vocals': _interp('vocals', 0.2),
+            'stem_bass': _interp('stem_bass', 0.2),
+            'other': _interp('other', 0.2),
+            'chord': chord,
+            'bpm': float(self.result.get('bpm', self.bpm))
+        }

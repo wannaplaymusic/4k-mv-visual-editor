@@ -94,6 +94,18 @@ class SurrealCollageEngine(BaseVisualEngine):
         master_key = self.current_master
         topo_key = self.current_topology
 
+        master_palettes = {
+            "dali": ([22, 16, 28], [215, 165, 95], [140, 185, 220]),
+            "magritte": ([18, 28, 46], [220, 225, 235], [75, 140, 200]),
+            "ernst": ([24, 22, 16], [175, 150, 105], [120, 155, 110]),
+            "miro": ([28, 20, 18], [235, 90, 75], [240, 200, 65]),
+            "kahlo": ([26, 16, 20], [210, 75, 95], [85, 175, 130]),
+            "chagall": ([16, 18, 38], [135, 140, 230], [225, 170, 210]),
+            "de_chirico": ([30, 22, 18], [210, 145, 90], [95, 125, 145]),
+            "bosch": ([18, 12, 14], [195, 95, 65], [130, 175, 145]),
+        }
+        bg_c, pri_c, sec_c = master_palettes.get(master_key, ([15, 12, 22], [220, 180, 110], [160, 200, 220]))
+
         code = f"""/**
  * 4K MV Visual Module: Surrealist Multi-Element Collage
  * Master Aesthetic: {master_key.upper()} | Topology: {topo_key.upper()}
@@ -106,6 +118,11 @@ let floatFrequency = {p_float_f}; // @wizard(min=0.01, max=0.15, step=0.01, labe
 let duotoneStrength = {p_duotone}; // @wizard(min=0.0, max=1.0, step=0.05, label="古典雙色調強度")
 let limbDecompose = {p_decomp}; // @wizard(min=0, max=180, step=5, label="肢體裂解展開")
 let audioReactivity = {p_audio}; // @wizard(min=0.0, max=3.0, step=0.1, label="音頻動態倍率")
+const SURREAL_MASTER = "{master_key}";
+const SURREAL_TOPOLOGY = "{topo_key}";
+const BG_COL = {bg_c};
+const PRI_COL = {pri_c};
+const SEC_COL = {sec_c};
 
 let audioData = {{ bass: 0.2, mid: 0.2, high: 0.2, energy: 0.2, beatPulse: 0.0 }};
 let elements = [];
@@ -127,10 +144,10 @@ function setup() {{
 
 function initSurrealElements() {{
   elements = [
-    {{ type: 'eye', label: '全知之眼', radius: 90, angle: 0, depth: 1.0, color: [220, 180, 110] }},
-    {{ type: 'clock', label: '融化鐘錶', radius: 130, angle: 1.2, depth: 0.8, color: [160, 200, 220] }},
-    {{ type: 'pillar', label: '荒原石柱', radius: 180, angle: 2.6, depth: 0.6, color: [180, 140, 120] }},
-    {{ type: 'butterfly', label: '金屬蝴蝶', radius: 240, angle: 4.1, depth: 0.5, color: [230, 90, 120] }},
+    {{ type: 'eye', label: '全知之眼', radius: 90, angle: 0, depth: 1.0, color: PRI_COL }},
+    {{ type: 'clock', label: '融化鐘錶', radius: 130, angle: 1.2, depth: 0.8, color: SEC_COL }},
+    {{ type: 'pillar', label: '荒原石柱', radius: 180, angle: 2.6, depth: 0.6, color: PRI_COL }},
+    {{ type: 'butterfly', label: '金屬蝴蝶', radius: 240, angle: 4.1, depth: 0.5, color: SEC_COL }},
     {{ type: 'torso', label: '石膏軀幹', radius: 0, angle: 0, depth: 1.2, color: [240, 235, 225] }}
   ];
 }}
@@ -146,11 +163,11 @@ function draw() {{
   let highMod = audioData.high * audioReactivity;
   let pulse = audioData.beatPulse;
 
-  background(15, 12, 22);
+  background(BG_COL[0], BG_COL[1], BG_COL[2]);
 
   // 繪製沙漠地平線
   noStroke();
-  fill(35 + bassMod * 20, 24, 38);
+  fill(Math.min(255, BG_COL[0] + 20 + bassMod * 20), Math.min(255, BG_COL[1] + 12), Math.min(255, BG_COL[2] + 16));
   rect(0, height * 0.62, width, height * 0.38);
 
   push();
@@ -165,7 +182,7 @@ function draw() {{
   scale(heroScale);
 
   // 石膏主幹與肢體解構展開
-  stroke(220, 210, 190, 200);
+  stroke(PRI_COL[0], PRI_COL[1], PRI_COL[2], 200);
   strokeWeight(2);
   fill(240, 235, 225, 230);
   
@@ -188,20 +205,32 @@ function draw() {{
   pop();
 
   // 達利哲學融化意象或馬格利特之眼
-  fill(20, 20, 35);
+  fill(BG_COL[0], BG_COL[1], BG_COL[2]);
   ellipse(0, -30, 42, 24);
-  fill(80, 180, 220);
+  fill(SEC_COL[0], SEC_COL[1], SEC_COL[2]);
   circle(sin(frameCount * 0.04) * 8, -30, 16);
   pop();
 
-  // 2. 繪製衛星軌道拼貼元素 (Satellite Elements)
+  // 2. 繪製衛星軌道拼貼元素 (Satellite Elements — 依 SURREAL_TOPOLOGY 改變空間拓撲)
   for (let i = 0; i < elements.length - 1; i++) {{
     let el = elements[i];
     let ang = frameCount * orbitSpeed + el.angle + midMod * 0.2;
     let r = orbitRadius * el.depth + sin(frameCount * 0.02 + i) * 20;
 
-    let ex = cos(ang) * r;
-    let ey = sin(ang) * (r * 0.45); // 橢圓透視軌道
+    let ex, ey;
+    if (SURREAL_TOPOLOGY === "totem_stack" || SURREAL_TOPOLOGY === "totem") {{
+      ex = sin(ang + i) * (35 + bassMod * 25);
+      ey = (i - 1.5) * (orbitRadius * 0.38);
+    }} else if (SURREAL_TOPOLOGY === "constellation") {{
+      ex = cos(ang * 0.7 + i * 1.57) * r * 1.15;
+      ey = sin(ang * 1.1 + i * 0.9) * r * 0.75;
+    }} else if (SURREAL_TOPOLOGY === "domino_cascade" || SURREAL_TOPOLOGY === "domino") {{
+      ex = (i - 1.5) * (orbitRadius * 0.52);
+      ey = sin(frameCount * 0.04 + i * 0.8) * (40 + bassMod * 35);
+    }} else {{
+      ex = cos(ang) * r;
+      ey = sin(ang) * (r * 0.45);
+    }}
 
     push();
     translate(ex, ey);

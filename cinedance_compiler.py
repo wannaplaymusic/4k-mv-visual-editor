@@ -11,7 +11,14 @@ CINEDANCE 鏡頭編譯系統 (Cinedance Shot Compilation Engine)
 
 import math
 import logging
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Union
+import numpy as np
+from PIL import Image
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 logger = logging.getLogger("StandaloneInjector.CinedanceCompiler")
 
@@ -335,10 +342,12 @@ class CinedanceShotCompiler:
         framing_mode: str = "fill",
         camera_lookat_offset: Tuple[float, float] = (0.0, 0.0),
         energy_hint: float = 0.5,
-        is_shock_counterpoint: bool = False
+        is_shock_counterpoint: bool = False,
+        camera_comfort_budget: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         編譯出完整的 CINEDANCE 分鏡光學元數據 (cinedance_optical_meta)
+        並執行 Critique-Clamp 閉環：依 camera_comfort_budget 與 ShotRiskAuditor 強制鉗位超限運鏡。
         """
         # 1. 編譯動態視場角與景深透視
         fov_meta = DynamicFOVCompiler.compile_fov(
@@ -375,6 +384,30 @@ class CinedanceShotCompiler:
             num_subjects=1
         )
 
+        # 4.5 Critique-Clamp 閉環鉗位：強制落實 camera_comfort_budget 與風險審計結果
+        clamped_by_auditor = False
+        dolly_active = bool(fov_meta["dolly_zoom_active"])
+        dolly_velocity = float(fov_meta["dolly_zoom_velocity"])
+        target_fov = float(fov_meta["target_fov_deg"])
+
+        budget = camera_comfort_budget if isinstance(camera_comfort_budget, dict) else {}
+        budget_mode = str(budget.get("mode", budget.get("camera_mode", ""))).lower()
+        is_still_hold = (
+            budget_mode in ("still_hold", "static_hold", "hold")
+            or bool(budget.get("force_static_hold", False))
+            or bool(budget.get("still_hold", False))
+        )
+        risk_level = str(risk_meta.get("risk_level", "LOW")).upper()
+        safe_damping = float(risk_meta.get("safe_damping_factor", 1.0))
+
+        if is_still_hold or risk_level in ("HIGH", "CRITICAL"):
+            dolly_active = False
+            dolly_velocity = 0.0
+            clamped_by_auditor = True
+        elif safe_damping < 1.0 and dolly_active:
+            dolly_velocity = round(dolly_velocity * safe_damping, 4)
+            clamped_by_auditor = True
+
         # 5. 編譯合成 CINEDANCE 15-Block 規範級 AI 提示詞 (用於對外導出)
         compiled_ai_prompt = (
             f"Cinematic shot, {section_name.upper()} sequence. "
@@ -385,10 +418,11 @@ class CinedanceShotCompiler:
         )
 
         return {
-            "target_fov_deg": fov_meta["target_fov_deg"],
+            "target_fov_deg": target_fov,
             "depth_compression_index": fov_meta["depth_compression_index"],
-            "dolly_zoom_active": fov_meta["dolly_zoom_active"],
-            "dolly_zoom_velocity": fov_meta["dolly_zoom_velocity"],
+            "dolly_zoom_active": dolly_active,
+            "dolly_zoom_velocity": dolly_velocity,
+            "clamped_by_auditor": clamped_by_auditor,
             "horizon_ndc_y": spatial_meta["horizon_ndc_y"],
             "subject_anchor_ndc": spatial_meta["subject_anchor_ndc"],
             "elastic_spring_k": spatial_meta["elastic_spring_k"],
@@ -401,3 +435,34 @@ class CinedanceShotCompiler:
             "risk_audit": risk_meta,
             "compiled_prompt_block": compiled_ai_prompt
         }
+
+    @classmethod
+    def apply_spatial_kinetic_breathing(
+        cls,
+        img: Union[np.ndarray, Image.Image],
+        t: float = 0.0,
+        composite_tension: float = 0.5,
+        beat_energy: float = 0.0,
+        fov_deg: float = 50.0
+    ) -> Union[np.ndarray, Image.Image]:
+        """
+        根據動態 FOV 與空間拉簧張力施加輕量空間呼吸縮放，支援直接傳入 np.ndarray 或 PIL.Image 並回傳相同型別。
+        """
+        is_pil = isinstance(img, Image.Image)
+        img_np = np.array(img) if is_pil else img
+        if img_np is None or img_np.size == 0 or cv2 is None:
+            return img
+
+        h, w = img_np.shape[:2]
+        fov_factor = (50.0 - float(fov_deg)) / 100.0
+        breath = 1.0 + math.sin(t * 1.2) * 0.015 * (0.5 + composite_tension) + beat_energy * 0.02 + fov_factor * 0.03
+        scale = max(0.92, min(1.12, breath))
+        if abs(scale - 1.0) < 1e-3:
+            return Image.fromarray(img_np) if is_pil else img_np
+
+        M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, scale)
+        warped = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        return Image.fromarray(warped) if is_pil else warped
+
+
+CineDanceCompiler = CinedanceShotCompiler

@@ -25,9 +25,10 @@
     "batch_date": "2026-09-25",
     "date_added": "2026-09-25 11:45:01",
     "used_in_videos": [
-        "2026 Core Thump.mp4"
+        "2026 Core Thump.mp4",
+        "Endless Elevator Descent (Variation).mp4"
     ],
-    "used_count": 1,
+    "used_count": 2,
     "expressive_profile": {
         "module_id": "MurmurationIII.json",
         "primary_psychological_state": "alienation_void",

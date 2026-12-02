@@ -97,6 +97,7 @@ def run_audit_and_deduplicate(dry_run: bool = False):
         'd2919f392258962ad55689de3b02c6f0',  # 4K MV blank placeholder
         'baae5a7c53682ba70206cac30c59c66e',  # generic OP placeholder
     }
+    GENERIC_BASE_NAMES = {"untitled", "my sketch", "sketch", "test", "new sketch"}
 
     file_metadata_cache = {}
     code_map = defaultdict(list)
@@ -169,7 +170,8 @@ def run_audit_and_deduplicate(dry_run: bool = False):
         # 2. 真實預覽縮圖 + 模組名稱指紋 (Tier 2: 攔截微調單一參數/註解作業 Fork，如 21)
         if t_md5 and t_md5 not in PLACEHOLDER_THUMB_MD5S:
             clean_name = re.sub(r'_\d+$', '', name.lower().strip())
-            visual_thumb_name_map[(clean_name, t_md5)].append(fname)
+            if clean_name and clean_name not in GENERIC_BASE_NAMES:
+                visual_thumb_name_map[(clean_name, t_md5)].append(fname)
 
     # 執行並查集合併
     for fp_hash, flist in code_map.items():
@@ -235,13 +237,14 @@ def run_audit_and_deduplicate(dry_run: bool = False):
 
         group_details = []
 
-        for dup_fn in duplicates_fn:
-            dup_info = file_metadata_cache[dup_fn]
+        duplicates = [file_metadata_cache[dup_fn] for dup_fn in duplicates_fn]
+        total_dup_count = canonical_info["used_count"] + sum(d["used_count"] for d in duplicates)
+
+        for dup_fn, dup_info in zip(duplicates_fn, duplicates):
             # 合併影片使用紀錄
             for v in dup_info["used_in"]:
                 if v not in merged_used_in:
                     merged_used_in.append(v)
-            merged_used_count = max(merged_used_count, len(merged_used_in), canonical_info["used_count"] + dup_info["used_count"])
 
             if dup_info["is_starred"]:
                 merged_starred = True
@@ -260,9 +263,11 @@ def run_audit_and_deduplicate(dry_run: bool = False):
                 "needs_qc": dup_info["needs_qc"]
             })
 
+        merged_used_count = max(len(merged_used_in), total_dup_count)
+
         # 更新 canonical_data
         canonical_data["used_in_videos"] = merged_used_in
-        canonical_data["used_count"] = max(merged_used_count, len(merged_used_in))
+        canonical_data["used_count"] = merged_used_count
         canonical_data["is_starred"] = merged_starred
         canonical_data["tags"] = merged_tags
 
