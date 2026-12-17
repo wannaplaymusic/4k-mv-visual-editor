@@ -70,51 +70,6 @@ class TestP0ContractsAndClosedLoop(unittest.TestCase):
         self.assertTrue(restored.rupture_token.active)
         self.assertTrue(restored.rupture_token.allow_dark_hold)
 
-    def test_03_chronos_palette_smoothstep_no_exponential_collapse(self):
-        from ambient_chronos_director import AmbientChronosDirector
-
-        director = AmbientChronosDirector()
-        src = [[0.0, 0.0, 0.0] for _ in range(4)]
-        tgt = [[1.0, 1.0, 1.0] for _ in range(4)]
-        director.in_transition = True
-        director.transition_start_time = 10.0
-        director.transition_duration = 10.0
-        director.source_palette_rgb = [list(c) for c in src]
-        director.active_palette_rgb = [list(c) for c in src]
-        director.target_palette_rgb = [list(c) for c in tgt]
-
-        # 呼叫多次前半段幀，確認中點 t=15.0 嚴格等於 Smoothstep(0.5) = 0.5，而非指數塌縮至 ~0.99
-        for t in [11.0, 12.0, 13.0, 14.0, 15.0]:
-            director.process_frame(t, {"sub_bass": 0.2, "high": 0.1, "mid": 0.2})
-
-        mid_val = director.active_palette_rgb[0][0]
-        self.assertAlmostEqual(mid_val, 0.5, places=3)
-
-    def test_04_bridge_double_buffer_dissolve_no_frame0_hard_jump(self):
-        from ambient_ai_director_bridge import AmbientCognitiveDirectorBridge
-
-        bridge = AmbientCognitiveDirectorBridge()
-        initial_motif = bridge.current_trio.motif_id
-        bridge.shot_start_time = 0.0
-        bridge.current_shot_duration = 20.0
-
-        # 觸發融鏡 (elapsed >= 20 * 1.5 = 30s)
-        res_start = bridge.tick_director_loop(
-            current_time=31.0, dt=0.033, audio_features={"sub_bass": 0.3, "centroid_norm": 0.4}
-        )
-        self.assertTrue(res_start["shot_state"]["in_cross_dissolve"])
-        # 第 0 幀仍應保持 initial_motif，不得硬跳變
-        self.assertEqual(res_start["polyphony_trio"]["motif_id"], initial_motif)
-        self.assertIsNotNone(res_start["shot_state"]["next_motif_id"])
-        staged_next = res_start["shot_state"]["next_motif_id"]
-
-        # 融鏡結束 (31 + 8.5 = 39.5s) 才提交至 current_trio
-        res_end = bridge.tick_director_loop(
-            current_time=39.5, dt=0.033, audio_features={"sub_bass": 0.3, "centroid_norm": 0.4}
-        )
-        self.assertFalse(res_end["shot_state"]["in_cross_dissolve"])
-        self.assertEqual(res_end["polyphony_trio"]["motif_id"], staged_next)
-
     def test_05_cinedance_critique_clamp_enforces_still_hold(self):
         from cinedance_compiler import CinedanceShotCompiler
 
@@ -158,19 +113,6 @@ class TestP0ContractsAndClosedLoop(unittest.TestCase):
             thirds_img[60:120, 185:245] = 220
             torque_res = ArtDirectorSentinel.evaluate_torque_balance(thirds_img)
             self.assertGreaterEqual(torque_res["score"], 95.0)
-
-            # 4) AutonomousPureFXEngine.update_params 必須接收並鉗位 active_trims
-            engine = AutonomousPureFXEngine(seed_string="p0_test", mode="ambient")
-            engine.update_params({
-                "shadow_boost": 0.99,       # 應鉗位至 0.35
-                "soft_knee_factor": 1.35,
-                "geom_boost": 1.25,
-                "circuit_breaker": True,
-            })
-            self.assertAlmostEqual(engine.params["shadow_boost"], 0.35, places=4)
-            self.assertAlmostEqual(engine.params["soft_knee_factor"], 1.35, places=4)
-            self.assertAlmostEqual(engine.params["geom_boost"], 1.25, places=4)
-            self.assertTrue(engine.params["circuit_breaker"])
 
     def test_07_windows_daemon_blocks_zip_slip_and_path_traversal(self):
         from tools.windows_render_daemon import _safe_extract_zip, _safe_resolve_within

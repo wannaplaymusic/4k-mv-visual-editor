@@ -4,6 +4,23 @@
 
 ---
 
+## 🧬 [v3.0.0] - 2026-12-17
+### 🎯 回歸下載視覺模組核心：徹底剝離 Blender / CPU 3D 點雲，建置 SQLite 基因模組庫與三層智能進化引擎
+
+- **✂️ Phase 1 大刀瘦身（移除 ~14,771 行 + 82MB `.npz` 點雲緩存）**：
+  - 徹底棄用並移除 Blender 算繪與 Pure FX CPU 3D 點雲體系（`render/blender_cinematic_renderer.py`、`tools/blender_geometric_alchemist.py`、`tools/open_3d_asset_ingester.py`、`pure_fx_volumetric_3d.py`、`pure_fx_genome.py`、`pure_fx_semantic_lexicon.py`、`pure_fx_studio_tab.py`、`assets_cache/3d_baked_npz/`）。
+  - 移除重複獨立視窗 `visual_studio.py` 與冗餘 `ambient_*` 殼層，保留精華 `ambient_color_guard.js`、`ambient_module_compatibility_gate.py` 與 `visual_studio_core/ast_param_engine.py`。
+- **📦 Phase 2 SQLite 基因模組庫 (`core/module_vault_db.py`)**：
+  - 將 `custom_visuals/` 4,593 個下載視覺模組增量索引至 SQLite（`assets_cache/module_genome.db`），分頁檢索延遲降至 **< 1ms**，支援 Tier-S/A/B/Archive 分級、音訊/滑鼠特徵靜態掃描與完整進化血統 `lineage` 持久化。
+- **🧬 Phase 3 三層視覺模組智能進化引擎 (`core/module_evolution_engine.py` + `module_evolution_lab_tab.py`)**：
+  - **L1（零崩潰自動音畫賦能）**：自動把下載模組的 `mouseX/mouseY/mouseIsPressed` 轉接至統一契約 `window.SAVAP_AUDIO`，注入 `@wizard` 即時推子與莫蘭迪彩度護欄，離線秒產 4 格候選子代。
+  - **L2（定向美學突變）& L3（跨模組基因雜交 Crossover）**：萃取親本 DNA 摘要並透過結構化 LLM 合成子代，全面強制經過 `validate_js_viability`（含 `node --check` ES6 語法驗證）活體閘門。
+  - 內建 **2×2 候選子代選種台**，人類藝術總監可一鍵送右側隔離沙盒預覽並點擊「💎 收編入庫 (Tier-S)」自動寫入世代血統。
+- **🎞️ Phase 4 主介面收斂與原生 9:16 輸出預設**：
+  - `main.py` 接入 `ModuleEvolutionLabTab` 取代舊 Pure FX 3D 分頁，並在母帶渲染器新增原生 **`9:16 Shorts (1080x1920)`** 算繪解析度預設。
+
+---
+
 ## 🛡️ [v2.0.0] - 2026-12-17
 ### 🏛️ 12 角色全方位審計重構：沙盒安全隔離、誠實技術把關、外科手術瘦身與真 Blender PBR+AgX 3D 渲染升級
 

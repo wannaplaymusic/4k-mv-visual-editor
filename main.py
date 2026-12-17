@@ -35,7 +35,7 @@ from PIL import Image
 
 from llm_director import LLMDirectorAgent
 from ai_incubator_tab import AIIncubatorTab
-from pure_fx_studio_tab import PureFXStudioTab
+from module_evolution_lab_tab import ModuleEvolutionLabTab
 from custom_visuals_library_tab import CustomVisualsLibraryTab
 from batch_history_manager import BatchHistoryManager
 from timeline_widget import MultiTrackTimelineWidget
@@ -7165,19 +7165,15 @@ class StandaloneInjectorApp(QMainWindow):
 
         self.event_bus = get_global_event_bus()
         self.init_code_editor_tab()
-        self.ai_incubator = AIIncubatorTab(self)
-        self.left_tabs.insertTab(1, self.ai_incubator, "🚀 AI 視覺資產孵化器")
         self.custom_visuals_tab = CustomVisualsLibraryTab(main_window=self, parent=self)
-        self.left_tabs.insertTab(2, self.custom_visuals_tab, "📦 視覺模組資產庫")
+        self.left_tabs.insertTab(1, self.custom_visuals_tab, "📦 基因模組庫與策展")
         self.custom_visuals_tab.moduleSelected.connect(self.preview_preset)
+        self.evolution_lab = ModuleEvolutionLabTab(main_window=self, parent=self)
+        self.left_tabs.insertTab(2, self.evolution_lab, "🧬 智能模組進化實驗室")
+        self.evolution_lab.moduleEvolvedAndSaved.connect(lambda _mid: self.custom_visuals_tab.reload_library())
+        self.ai_incubator = AIIncubatorTab(self)
+        self.left_tabs.insertTab(3, self.ai_incubator, "🚀 AI 孵化器")
         self.init_renderer_tab()
-        self.pure_fx_studio = PureFXStudioTab(self)
-        self.left_tabs.addTab(self.pure_fx_studio, "🧊 3D 程序化世界引擎 (Pure FX)")
-        self.pure_fx_studio.presetSelected.connect(self._on_pure_fx_preset_synced)
-        self.pure_fx_studio.parametersChanged.connect(self._on_pure_fx_params_synced)
-        self.pure_fx_studio.audioLoaded.connect(self._on_pure_fx_audio_loaded)
-        self.pure_fx_studio.albumFolderLoaded.connect(self._on_pure_fx_album_folder_loaded)
-        self.pure_fx_studio.startPureFXRenderRequested.connect(self._on_pure_fx_start_render)
 
         # ----------------------------------------------------
         # Right Panel (Sandbox & Console)
@@ -7968,7 +7964,7 @@ class StandaloneInjectorApp(QMainWindow):
         res_lbl.setStyleSheet("color: #a1a1aa; font-size: 11px;")
         self.res_select = QComboBox(export_panel)
         self.res_select.setView(QListView())
-        self.res_select.addItems(["4K (3840x2160)", "1080p (1920x1080)", "720p (1280x720)"])
+        self.res_select.addItems(["4K (3840x2160)", "9:16 Shorts (1080x1920)", "1080p (1920x1080)", "720p (1280x720)"])
         self.res_select.setStyleSheet("background-color: #18181b; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
         config_box.addWidget(res_lbl)
         config_box.addWidget(self.res_select)
@@ -13320,7 +13316,9 @@ function draw() {
             
             # Resolution config (提前提取以支援解析度精確跳過比對)
             res_str = self.res_select.currentText()
-            if "4K" in res_str:
+            if "9:16" in res_str:
+                w, h = 1080, 1920
+            elif "4K" in res_str:
                 w, h = 3840, 2160
             elif "1080p" in res_str:
                 w, h = 1920, 1080
@@ -13642,7 +13640,9 @@ function draw() {
 
         # Resolution config
         res_str = self.res_select.currentText()
-        if "4K" in res_str:
+        if "9:16" in res_str:
+            w, h = 1080, 1920
+        elif "4K" in res_str:
             w, h = 3840, 2160
         elif "1080p" in res_str:
             w, h = 1920, 1080

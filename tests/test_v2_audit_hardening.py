@@ -128,11 +128,69 @@ class TestV2AuditHardening(unittest.TestCase):
         self.assertIn("window.__audioData", main_src)
         self.assertIn("window.SAVAP_AUDIO", gen_src)
 
-    def test_09_blender_cinematic_renderer_importable(self):
-        from render.blender_cinematic_renderer import find_blender_executable, render_cinematic_3d_frame
+    def test_09_v3_zero_blender_and_purefx3d_bloat(self):
+        for removed in (
+            "render/blender_cinematic_renderer.py",
+            "tools/blender_geometric_alchemist.py",
+            "pure_fx_volumetric_3d.py",
+            "pure_fx_studio_tab.py",
+            "visual_studio.py",
+        ):
+            self.assertFalse((WORKSPACE_DIR / removed).exists(), f"{removed} should be retired in v3.0")
 
-        self.assertTrue(callable(find_blender_executable))
-        self.assertTrue(callable(render_cinematic_3d_frame))
+    def test_10_v3_module_vault_db_and_lineage(self):
+        from core.module_vault_db import ModuleVaultDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ModuleVaultDB(db_path=os.path.join(tmp, "vault.db"))
+            cv_dir = os.path.join(tmp, "custom_visuals")
+            out_json = db.register_evolved_module(
+                custom_visuals_dir=cv_dir,
+                module_id="test_evo_g1",
+                name="Test Evolved Module",
+                code="function setup(){createCanvas(windowWidth,windowHeight);} function draw(){const a=window.SAVAP_AUDIO;}",
+                parent_ids=["parent_sketch_01"],
+                mutation_type="L1:sub_bass_pulse",
+                generation=1,
+                parent_licenses=["CC-BY-SA"],
+                tier="S",
+            )
+            self.assertTrue(os.path.exists(out_json))
+            rows, total = db.query_modules(tier="S", only_evolved=True)
+            self.assertEqual(total, 1)
+            self.assertEqual(rows[0]["module_id"], "test_evo_g1")
+            self.assertEqual(rows[0]["has_audio_binding"], 1)
+
+    def test_11_v3_three_tier_evolution_engine_l1_quad_and_js_gate(self):
+        from core.module_evolution_engine import ModuleEvolutionEngine, validate_js_viability
+
+        sample_parent = """
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+}
+function draw() {
+  background(10);
+  circle(mouseX, mouseY, mouseIsPressed ? 80 : 40);
+}
+"""
+        engine = ModuleEvolutionEngine()
+        quad = engine.generate_evolution_quad(
+            parent_a_code=sample_parent,
+            parent_a_id="sample_mouse_sketch",
+            parent_a_meta={"name": "Mouse Orbit", "license": "MIT"},
+            level="L1",
+            use_llm=False,
+        )
+        self.assertEqual(len(quad), 4)
+        for cand in quad:
+            self.assertTrue(cand.viability_ok, f"Candidate failed viability: {cand.viability_notes}")
+            self.assertIn("window.SAVAP_AUDIO", cand.code)
+            self.assertIn("__savapVirtualMouseX()", cand.code)
+            self.assertIn("@wizard(", cand.code)
+            self.assertEqual(cand.generation, 1)
+
+        bad_ok, _ = validate_js_viability("function draw() { let a = ;;; }")
+        self.assertFalse(bad_ok)
 
 
 if __name__ == "__main__":

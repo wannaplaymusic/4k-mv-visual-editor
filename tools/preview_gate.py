@@ -29,12 +29,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 # Workspace root
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
-os.chdir(WORKSPACE_DIR)
-sys.path.insert(0, str(WORKSPACE_DIR))
-
-from pure_fx_genome import PureFXGenomeComposer
-from pure_fx_volumetric_3d import WORLD_MATRIX_TITLES_ZH
-from post_processor import AutonomousPureFXEngine
+if str(WORKSPACE_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKSPACE_DIR))
 
 
 def _load_cjk_font(size: int = 22) -> ImageFont.ImageFont:
