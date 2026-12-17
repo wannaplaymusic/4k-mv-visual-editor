@@ -5,11 +5,10 @@ SENTINEL: Spatiotemporal Tiler & Objective Perceptual Feature Extractor
 2. 感知色彩 OKLCH 與光流動態數值特徵提取
 """
 
-import math
 import numpy as np
 import cv2
 from PIL import Image
-from typing import List, Tuple, Dict, Any
+from typing import List, Dict, Any
 
 class SpatiotemporalTiler:
     """

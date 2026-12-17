@@ -8,7 +8,7 @@ import os
 import sys
 import subprocess
 import logging
-from typing import List, Optional
+from typing import List
 
 logger = logging.getLogger("StandaloneInjector.SentinelHooks")
 WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

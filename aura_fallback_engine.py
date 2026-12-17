@@ -21,7 +21,6 @@ AURA FALLBACK ENGINE (Project Aura-Fallback)
 """
 
 import os
-import sys
 import math
 import time
 import json
@@ -29,7 +28,7 @@ import random
 import logging
 from typing import Optional, Dict, Any, Tuple, List
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger("AuraFallbackEngine")
 
@@ -54,6 +53,7 @@ class AuraFallbackEngine:
         # 決定種子
         import hashlib
         hash_val = int(hashlib.md5(self.seed_string.encode('utf-8')).hexdigest(), 16)
+        self.seed_hash = hash_val % 1024
         self.rng = random.Random(hash_val)
 
         # 狀態快取與物理時間步
@@ -311,10 +311,12 @@ class AuraFallbackEngine:
             dt = 1.0 / 30.0
         self.last_t = t
 
-        # 依樂段動態選擇主/輔形態
+        # 依樂段與確定性 8 秒時間視窗選擇主/輔形態（禁止逐幀隨機切換造成 30fps 光敏閃屏）
         sec_lower = str(section_name).lower()
         is_climax = any(k in sec_lower for k in ("drop", "chorus", "build"))
-        current_mode = self.secondary_mode if (is_climax and self.rng.random() < 0.35) else self.primary_mode
+        bar_window = int(max(0.0, t) // 8.0)
+        use_secondary = is_climax and ((bar_window + int(getattr(self, "seed_hash", 0))) % 2 == 1)
+        current_mode = self.secondary_mode if use_secondary else self.primary_mode
 
         # 1. 執行核心生成算子 (在微縮網格上執行以確保 6ms 以內完成)
         if current_mode == "ReactionDiffusion":

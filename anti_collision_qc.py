@@ -1,7 +1,5 @@
 import os
 import cv2
-import json
-import time
 import numpy as np
 from typing import List, Optional
 
@@ -121,19 +119,3 @@ class AntiCollisionQC:
                         return False
         return True
 
-    def save_fingerprint(self, module_name: str, frame_np: np.ndarray):
-        """ 將渲染樣本壓縮並保存為指紋檔案，供跨工作階段防撞比對 """
-        if not self.db_dir or frame_np is None:
-            return
-        
-        try:
-            thumb = cv2.resize(frame_np, (160, 90))
-            if len(thumb.shape) == 3 and thumb.shape[2] == 4:
-                thumb = cv2.cvtColor(thumb, cv2.COLOR_RGBA2BGR)
-            elif len(thumb.shape) == 3:
-                thumb = cv2.cvtColor(thumb, cv2.COLOR_RGB2BGR)
-
-            save_path = os.path.join(self.db_dir, f"qc_{module_name}_{int(time.time())}.jpg")
-            cv2.imwrite(save_path, thumb, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        except Exception:
-            pass

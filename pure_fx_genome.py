@@ -43,12 +43,6 @@ from pure_fx_semantic_lexicon import (
     finalize_axes,
     arc_envelope,
     AUTEUR_THEMES,
-    NARRATIVE_ARCS,
-    PALETTE_FAMILIES,
-    SCALE_REGIMES,
-    MATERIALS,
-    DENSITY_REGIMES,
-    COMPOSITIONS,
 )
 
 import numpy as np

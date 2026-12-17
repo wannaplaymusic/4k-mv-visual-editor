@@ -11,16 +11,14 @@ SENTINEL-CHRONOS: Ambient AI Auteur Director Bridge
 3. 32 維全態物理參數自適應動態編舞引擎 (Dynamic Choreography)
 """
 
-import os
 import math
-import random
 import logging
 from typing import Dict, Any, List, Optional, Tuple
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ambient_chronos_director import AmbientChronosDirector
 from ambient_module_compatibility_gate import AmbientModuleCompatibilityGate
-from savap_ambient_modulation_matrix import SAVAPAmbientModulationBus, Ambient32DParameters
+from savap_ambient_modulation_matrix import SAVAPAmbientModulationBus
 
 logger = logging.getLogger("VisualStudio.AmbientAIDirector")
 

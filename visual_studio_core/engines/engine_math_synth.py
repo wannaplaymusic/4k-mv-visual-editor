@@ -9,10 +9,14 @@ Math Synth Engine (神經幾何與數學拓撲孵化引擎)
 import random
 from typing import Dict, List, Any, Optional, Callable
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QSlider, QGroupBox, QFrame
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QComboBox,
+    QPushButton,
+    QGroupBox,
 )
-from PyQt6.QtCore import Qt
 from visual_studio_core.engines.base_engine import BaseVisualEngine, EngineMetadata
 
 

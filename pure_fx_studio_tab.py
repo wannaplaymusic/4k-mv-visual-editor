@@ -19,7 +19,6 @@ import math
 import logging
 from typing import Dict, List, Any, Optional
 
-import numpy as np
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider,
     QPushButton, QComboBox, QListWidget, QListWidgetItem,

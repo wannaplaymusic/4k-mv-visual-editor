@@ -12,13 +12,21 @@ import subprocess
 from typing import Dict, List, Any, Optional
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QComboBox, QListWidget, QListWidgetItem,
-    QFrame, QSplitter, QProgressBar, QSizePolicy, QScrollArea,
-    QTextEdit, QApplication
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QComboBox,
+    QListWidget,
+    QListWidgetItem,
+    QFrame,
+    QSplitter,
+    QTextEdit,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QSize
-from PyQt6.QtGui import QFont, QColor, QPixmap, QIcon
+from PyQt6.QtGui import QPixmap
 
 logger = logging.getLogger("VisualStudio.CustomVisualsLibraryTab")
 
@@ -243,7 +251,8 @@ class CustomVisualsLibraryTab(QWidget):
         self.view_mode = 0  # 0: 網格卡片, 1: 詳細列表
 
         self._init_ui()
-        self.reload_library()
+        # 延遲至事件迴圈啟動後載入，避免在主視窗啟動瞬間同步 json.load() 4,594 檔阻塞 UI
+        QTimer.singleShot(150, self.reload_library)
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)

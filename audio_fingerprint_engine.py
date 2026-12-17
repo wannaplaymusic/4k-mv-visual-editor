@@ -2,7 +2,7 @@ import os
 import hashlib
 import logging
 import numpy as np
-from typing import Optional, List, Union
+from typing import Optional
 
 logger = logging.getLogger("StandaloneInjector.AudioFingerprint")
 
@@ -420,7 +420,6 @@ def get_genre_profile(genre_key: str) -> dict:
     return GENRE_REGISTRY.get(canonical, GENRE_REGISTRY["techno"])
 
 
-
 def extract_path_genre_prior(audio_path: Optional[str]) -> Optional[str]:
     """從檔案路徑與目錄中提取風格先驗（例如 /Techno 2026-2/ -> techno）"""
     if not audio_path or not isinstance(audio_path, str):
@@ -710,8 +709,6 @@ class GenreSemanticClassifier:
         return scores
 
 
-
-
 class AudioFingerprintEngine:
     """
     音訊語意指紋與 3D 拓撲流形映射引擎
@@ -842,54 +839,6 @@ class AudioFingerprintEngine:
 
         return vector
 
-    def fit_and_project_batch(self, clap_vectors: np.ndarray) -> np.ndarray:
-        """
-        對曲目向量矩陣進行 UMAP 3D 拓撲映射，輸出 [0.0, 1.0] 的 3D DNA 座標
-        """
-        if clap_vectors.ndim == 1:
-            clap_vectors = clap_vectors.reshape(1, -1)
-
-        n_samples = clap_vectors.shape[0]
-        has_umap = _check_umap()
-        if has_umap and self.reducer is None:
-            import umap
-            self.reducer = umap.UMAP(n_components=3, n_neighbors=15, min_dist=0.1, metric='cosine', random_state=42)
-
-        if has_umap and self.reducer is not None and n_samples >= 4:
-            if hasattr(self.reducer, 'n_neighbors') and self.reducer.n_neighbors >= n_samples:
-                self.reducer.n_neighbors = max(2, n_samples - 1)
-            dna_coords = self.reducer.fit_transform(clap_vectors)
-            self._is_reducer_fitted = True
-        elif has_umap and self.reducer is not None and self._is_reducer_fitted:
-            dna_coords = self.reducer.transform(clap_vectors)
-        else:
-            # 偽 3D 流形投影 (Deterministic Linear Projection)
-            proj_matrix = np.sin(np.arange(clap_vectors.shape[1] * 3).reshape(clap_vectors.shape[1], 3) * 0.12)
-            dna_coords = np.dot(clap_vectors, proj_matrix)
-
-        dna_min = np.min(dna_coords, axis=0)
-        dna_max = np.max(dna_coords, axis=0)
-        range_val = dna_max - dna_min
-        range_val[range_val < 1e-8] = 1.0
-        normalized_dna = np.clip((dna_coords - dna_min) / range_val, 0.0, 1.0)
-        return normalized_dna
-
-    def generate_track_seed(self, audio_path: str, dna_coord: np.ndarray) -> int:
-        """
-        根據音訊頭部數據與 3D DNA 座標生成確定性 32-bit 隨機種子 (供 p5.js / WebGL 使用)
-        """
-        header_hash = "00000000"
-        if os.path.exists(audio_path):
-            try:
-                with open(audio_path, "rb") as f:
-                    header = f.read(1024 * 64)
-                header_hash = hashlib.sha256(header).hexdigest()
-            except Exception:
-                pass
-                
-        coord_str = f"{dna_coord[0]:.5f}_{dna_coord[1]:.5f}_{dna_coord[2]:.5f}"
-        final_hash = hashlib.sha256(f"{header_hash}_{coord_str}".encode('utf-8')).hexdigest()
-        return int(final_hash[:8], 16)
 
     def _run_yamnet_onnx(self, audio_path: str) -> Optional[dict]:
         """ Tier 1: 執行本機 YAMNet ONNX (15MB) 深度音訊事件與音樂風格分類 """

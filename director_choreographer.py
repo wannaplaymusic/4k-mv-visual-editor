@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import math
 import logging
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Tuple
 from saliency_eyetrace_bridge import SaliencyEyeTraceBridge
 from cinedance_compiler import CinedanceShotCompiler
 from expressive_modulator import ExpressiveModulator

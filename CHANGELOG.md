@@ -4,6 +4,31 @@
 
 ---
 
+## 🛡️ [v2.0.0] - 2026-12-17
+### 🏛️ 12 角色全方位審計重構：沙盒安全隔離、誠實技術把關、外科手術瘦身與真 Blender PBR+AgX 3D 渲染升級
+
+- **🔒 P0 資訊安全與沙盒隔離**：
+  - 新增 **`core/sandbox_server.py`**，以綁定 `127.0.0.1` 隨機埠且採嚴格靜態資產白名單的隔離 HTTP 伺服器取代 `file://` + `--disable-web-security`（敏感憑證與路徑穿越一律回傳 `403 Forbidden`）。
+  - 移除 `main.py` 與 `code_injector.py` 全域停用同源政策旗標與本地 `file://` 存取權限；收緊 `youtube_credentials/*` 權限至 `0600` 並補齊 `.gitignore`（`social_browser_profile/`、`ai_engine_config.json`、根目錄憑證）。
+- **🔬 P0 科學誠信與 Fail-Closed 品質閘門**：
+  - 重構 **`art_director_sentinel.py`**：移除未載入神經模型卻標榜 DOVER/VBench 之不實宣稱、刪除 0 幀抽檢硬編碼 `88.5` A+ 證書，改為 `0.0 / UNVERIFIED` 並補齊 `REJECTED (FAIL)` 攔截與實測動態診斷。
+  - 強化 **`distribution_quality_gate.py`** 為嚴格 **Fail-Closed**；修正 **`saliency_eyetrace_bridge.py`** 停止用 `crc32` 偽造高信心顯著座標。
+- **🐛 P0 核心契約與審美 Bug 修復**：
+  - 統一全站音訊契約 `window.SAVAP_AUDIO`（同步相容 `window.__audioData`），恢復 AI 孵化器生成模組之音畫互動，並取消 LLM 失敗靜默假成功。
+  - 修正 **`aura_fallback_engine.py`** 逐幀隨機切換造成的 30fps 光敏閃屏風險，改為確定性 8 秒樂段視窗平滑切換。
+  - 重寫 **`three_direction_cover_generator.py`** 單詞邊界自動換行（`textbbox`）與動態欄寬對齊，徹底消除標題腰斬、表格文字碰撞與無圖硬印假分數；支援 9:16 豎屏堆疊佈局。
+  - 升級 **`tools/preview_gate.py`** 採用 Pillow + CJK 字體徹底消滅 `????????` 亂碼，並疊加每幀客觀像素遙測（亮度、對比、邊緣密度與 `PASS/WARN` 標籤）。
+- **✂️ P1 外科手術瘦身與解耦獨立**：
+  - 移除 21 個崩壞、假評分或零呼叫死碼檔案（超現實拼貼群組、偽世界模型與偽 OptiX CPU 畫圓匯出器、高危社群爬蟲、`ast_sandbox_patcher.py`、`savap_audio_kinematics.py`、`emergent_physics_engine.py`、靜態假看板等）。
+  - 將 YouTube 發行與優化套件剝離獨立至 **`standalone_tools/youtube_distribution/`**（收斂為單專案 ToS 合規 OAuth、修正 PST/UTC+8 時區錯位與 TikTok 重複上傳縮排 Bug）；將像素生成器剝離至 **`standalone_tools/pixel_generator/`**。
+  - 主介面 **`main.py`** 從 12 個分頁收斂為 5 個純視覺核心分頁，接通 `SAVAPEventBus` 與時間軸 `time_seeked` 拖曳響應，並將模組庫改為延遲載入以消除啟動卡頓。
+- **🧊 P2 真 3D PBR + AgX 電影算繪管線**：
+  - 新增 **`render/blender_cinematic_renderer.py`**，直接調度本機 Blender 執行真實金屬粗糙度 PBR 材質、三點電影光影、50mm 景深與 AgX 色彩映射，取代 CPU `cv2.circle` 點雲光柵。
+- **✅ 回歸測試綠燈驗收**：
+  - 移除 4 支引用已刪除模組的過時測試檔，新增 **`tests/test_v2_audit_hardening.py`** 鎖定全數安全、合規與誠信契約。
+
+---
+
 ## 🚀 [v1.6.0] - 2026-10-26
 ### 🌌 SAVAP 空間氛圍渲染架構、Ambient Drone Studio 獨立工作站、27 大電影作者世界觀、全庫代碼指紋去重與 YouTube 智慧排程發布
 

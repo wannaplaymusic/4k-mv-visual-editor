@@ -13,8 +13,8 @@ SAVAP (Surreal-AudioVisual Asset Pipeline) 32-D Audiovisual Micro-Modulation Mat
 
 import math
 import logging
-from typing import Dict, Any, List, Tuple, Optional
-from dataclasses import dataclass, field, asdict
+from typing import Dict, Any, Optional
+from dataclasses import dataclass, asdict
 
 logger = logging.getLogger("SAVAP.ModulationMatrix")
 

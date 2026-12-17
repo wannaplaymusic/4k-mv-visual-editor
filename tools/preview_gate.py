@@ -21,7 +21,7 @@ import math
 import time
 import argparse
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import cv2
@@ -32,9 +32,47 @@ WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 os.chdir(WORKSPACE_DIR)
 sys.path.insert(0, str(WORKSPACE_DIR))
 
-from pure_fx_genome import PureFXGenomeComposer, resolve_song_world_matrix
+from pure_fx_genome import PureFXGenomeComposer
 from pure_fx_volumetric_3d import WORLD_MATRIX_TITLES_ZH
 from post_processor import AutonomousPureFXEngine
+
+
+def _load_cjk_font(size: int = 22) -> ImageFont.ImageFont:
+    """載入支援繁體中文與英文的 TrueType 字體（徹底消滅 cv2.putText ???? 亂碼）。"""
+    candidates = [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ]
+    zh_font_dir = WORKSPACE_DIR / "font" / "Chinese"
+    if zh_font_dir.exists():
+        for ext in ("*.ttf", "*.otf", "*.ttc"):
+            for p in sorted(zh_font_dir.glob(ext))[:5]:
+                candidates.insert(0, str(p))
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _compute_frame_gate_metrics(frame_rgb: np.ndarray) -> dict:
+    """計算單幀客觀像素技術指標（亮度均值、動態對比、邊緣密度、黑屏警告）。"""
+    gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY)
+    mean_luma = float(np.mean(gray))
+    std_luma = float(np.std(gray))
+    edges = cv2.Canny(gray, 50, 150)
+    edge_ratio = float(np.mean(edges > 0))
+    is_black = mean_luma < 8.0 and std_luma < 6.0
+    return {
+        "mean_luma": round(mean_luma, 1),
+        "std_luma": round(std_luma, 1),
+        "edge_pct": round(edge_ratio * 100.0, 1),
+        "pass": (not is_black) and std_luma >= 12.0,
+    }
 
 
 STAGE_NAMES = [
@@ -119,50 +157,48 @@ def render_track_preview_keyframes(
     elapsed = time.time() - t_start
     print(f"   ⚡ 6 幀渲染完成，耗時: {elapsed:.2f} 秒 ({elapsed/len(stages):.2f}s/幀)")
 
-    # 縫合膠卷 (橫向排列)
+    # 縫合膠卷 (橫向排列，使用 Pillow + CJK 字體徹底消滅 ???? 亂碼)
     gap = 8
-    banner_h = 70
+    banner_h = 84
     strip_w = width * len(frames) + gap * (len(frames) - 1)
     strip_h = height + banner_h
     strip = np.zeros((strip_h, strip_w, 3), dtype=np.uint8)
+    strip[:banner_h, :] = (16, 18, 22)
 
-    # 頂部資訊條底色
-    strip[:banner_h, :] = (20, 22, 28)
-
-    for i, (f, (pct, stage_label)) in enumerate(zip(frames, stages)):
+    for i, f in enumerate(frames):
         x_start = i * (width + gap)
         strip[banner_h:, x_start:x_start + width] = f
 
-        # 在單幀上方標註時間與階段
+    pil_strip = Image.fromarray(strip)
+    draw = ImageDraw.Draw(pil_strip)
+    font_title = _load_cjk_font(22)
+    font_label = _load_cjk_font(17)
+
+    pass_count = 0
+    for i, (f, (pct, stage_label)) in enumerate(zip(frames, stages)):
+        x_start = i * (width + gap)
+        metrics = _compute_frame_gate_metrics(f)
+        if metrics["pass"]:
+            pass_count += 1
         t_sec = int(pct * total_duration)
         min_sec = f"{t_sec // 60}:{t_sec % 60:02d}"
-        label_text = f"[{pct*100:.0f}% | {min_sec}] {stage_label}"
-        cv2.putText(
-            strip,
-            label_text,
-            (x_start + 14, banner_h - 18),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (210, 225, 240),
-            1,
-            cv2.LINE_AA
+        gate_tag = "PASS" if metrics["pass"] else "WARN"
+        tag_color = (110, 231, 183) if metrics["pass"] else (248, 113, 113)
+        label_text = (
+            f"[{pct*100:.0f}% | {min_sec}] {stage_label}  "
+            f"| Y={metrics['mean_luma']} σ={metrics['std_luma']} Edge={metrics['edge_pct']}% [{gate_tag}]"
         )
+        draw.text((x_start + 14, 48), label_text, fill=tag_color, font=font_label)
 
     # 主標題
-    title_text = f"PREVIEW GATE: {track_stem} | World: {wm_zh} ({wm_en}) | Dur: {int(total_duration)}s"
-    cv2.putText(
-        strip,
-        title_text,
-        (16, 26),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.75,
-        (255, 215, 120),
-        2,
-        cv2.LINE_AA
+    title_text = (
+        f"PREVIEW GATE ({pass_count}/{len(frames)} TECH PASS): {track_stem} "
+        f"| 世界觀: {wm_zh} ({wm_en}) | 時長: {int(total_duration)}s"
     )
+    draw.text((16, 12), title_text, fill=(255, 215, 120), font=font_title)
 
     out_strip_path = out_dir / f"{track_stem}_preview_strip.jpg"
-    Image.fromarray(strip).save(out_strip_path, quality=92)
+    pil_strip.save(out_strip_path, quality=92)
     print(f"   💾 聯排膠卷已保存: {out_strip_path}")
 
     return frames, out_strip_path

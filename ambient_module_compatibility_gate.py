@@ -14,7 +14,6 @@ SENTINEL-CHRONOS: Ambient & Drone Module Compatibility Gate
 """
 
 import os
-import re
 import json
 import logging
 from typing import Dict, List, Any, Optional, Set, Tuple
@@ -191,39 +190,6 @@ class AmbientModuleCompatibilityGate:
         # 預設：凡有高速度或抖動嫌疑的一律列入紅色隔離
         return "RED"
 
-    def filter_candidate_modules(
-        self,
-        candidate_ids: List[str],
-        allow_yellow_with_modulation: bool = True
-    ) -> List[Dict[str, Any]]:
-        """
-        針對導演系統提供的候選模組池，實施強效過濾與標記
-        返回安全可用的模組清單及其適配改造指令
-        """
-        approved = []
-        for mod_id in candidate_ids:
-            if mod_id in self.green_modules:
-                approved.append({
-                    "module_id": mod_id,
-                    "tier": "GREEN",
-                    "action": "DIRECT_EXECUTION",
-                    "speed_multiplier": 1.0,
-                    "color_desaturation": 0.0,
-                    "meta": self.module_metadata.get(mod_id, {})
-                })
-            elif mod_id in self.yellow_modules and allow_yellow_with_modulation:
-                approved.append({
-                    "module_id": mod_id,
-                    "tier": "YELLOW",
-                    "action": "AST_DECELERATION_MODULATION",
-                    "speed_multiplier": 0.05,  # 強制注入 0.05x 極限阻尼
-                    "color_desaturation": 0.35, # 柔和脫水
-                    "meta": self.module_metadata.get(mod_id, {})
-                })
-            else:
-                # RED: 阻斷，不進入可用清單
-                continue
-        return approved
 
     def get_native_ambient_roster(self, limit: int = 50) -> List[str]:
         """
@@ -232,19 +198,6 @@ class AmbientModuleCompatibilityGate:
         deduped = sorted({k[:-5] if k.endswith(".json") else k for k in self.green_modules})
         return deduped[:limit]
 
-    def generate_ast_deceleration_patch(self, js_code: str) -> str:
-        """
-        對被選中的黃色模組實施 AST/正則級的時間步長閹割手術 (Kaelen Sparks 規範)
-        """
-        # 1. 注入時間膨脹變量
-        patch_header = """
-// [SENTINEL-CHRONOS] Ambient Deceleration Time-Dilation Patch
-var __ambient_time_scale = 0.04;
-"""
-        patched = js_code.replace("frameCount * 0.1", "frameCount * 0.005")
-        patched = re.sub(r'\bframeCount\b', '(frameCount * __ambient_time_scale)', patched)
-        
-        return patch_header + patched
 
     def evaluate_savap_asset(self, asset: Any) -> Tuple[str, str]:
         """
@@ -310,11 +263,6 @@ var __ambient_time_scale = 0.04;
             
         return "RED"
 
-    def is_ambient_compatible(self, mod_id: str, module_data: Optional[Dict[str, Any]] = None) -> bool:
-        """
-        判定模組是否獲準在 Ambient / Drone 場景下使用 (GREEN 或 YELLOW)
-        """
-        return self.get_module_tier(mod_id, module_data) in ("GREEN", "YELLOW")
 
     def audit_module_vivid_color_risk(self, mod_id: str, code_snippet: Optional[str] = None) -> Dict[str, Any]:
         """

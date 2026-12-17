@@ -81,27 +81,6 @@ class SemanticQueueManager:
 
         return cls._with_lock(_op)
 
-    @classmethod
-    def recover_stale_running(cls) -> int:
-        """將先前崩潰殘留在 running 的任務重新放回 pending"""
-        def _op():
-            queue_data = cls._load_json(QUEUE_FILE, {"pending": [], "running": [], "failed": []})
-            running = queue_data.get("running", [])
-            if not running:
-                return 0
-            pending = queue_data.get("pending", [])
-            recovered = 0
-            for task in running:
-                nt = cls.normalize_key(task)
-                if nt and nt not in pending:
-                    pending.append(nt)
-                    recovered += 1
-            queue_data["pending"] = pending
-            queue_data["running"] = []
-            cls._save_json(QUEUE_FILE, queue_data)
-            return recovered
-
-        return cls._with_lock(_op)
 
     @classmethod
     def pop_next_task(cls) -> Optional[str]:

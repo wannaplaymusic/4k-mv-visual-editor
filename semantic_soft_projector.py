@@ -9,7 +9,7 @@ SENTINEL: Hierarchical Semantic Soft Projector
   Level 3: OKLCH 色彩與動態幾何承接 (Geometric Continuity Fallback)
 """
 
-from typing import List, Dict, Any, Optional
+from typing import Dict, Any
 
 # 榮格原型空間與心靈狀態的拓撲鄰近圖
 PSYCHOLOGICAL_NEIGHBORHOOD = {
@@ -61,33 +61,3 @@ class SemanticSoftProjector:
         # 5. 通用基礎親和度 (Level 3 - 承接底線)
         return 0.25
 
-    @classmethod
-    def resolve_candidates_with_fallback(
-        cls,
-        target_state: str,
-        target_archetype: str,
-        available_modules: List[Dict[str, Any]],
-        expressive_db: Dict[str, Any],
-        min_affinity_threshold: float = 0.5
-    ) -> List[Dict[str, Any]]:
-        """
-        具有層級回退能力的候選池解析器
-        若以高門檻篩選出的候選模組不足 3 個，自動沿拓撲階梯向下放寬，保證系統永不死鎖
-        """
-        thresholds = [min_affinity_threshold, 0.4, 0.2, 0.0]
-
-        for th in thresholds:
-            eligible = []
-            for mod in available_modules:
-                mod_id = mod.get("_filename_key") or mod.get("name")
-                profile = mod.get("expressive_profile") or expressive_db.get(mod_id, {})
-                affinity = cls.calculate_semantic_affinity(target_state, target_archetype, profile)
-                if affinity >= th:
-                    mod_with_aff = dict(mod)
-                    mod_with_aff["_computed_semantic_affinity"] = affinity
-                    eligible.append(mod_with_aff)
-
-            if len(eligible) >= 3:
-                return eligible
-
-        return available_modules

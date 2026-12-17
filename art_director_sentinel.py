@@ -13,12 +13,11 @@
 """
 
 import os
-import sys
 import time
 import math
 import json
 import numpy as np
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 
 try:
     import cv2
@@ -698,6 +697,7 @@ class ArtDirectorSentinel:
         if not track_records:
             track_records = self.history_records
 
+        inspected_count = len(track_records)
         if track_records:
             scores = [r["total_score"] for r in track_records]
             avg_score = round(float(np.mean(scores)), 1)
@@ -713,58 +713,86 @@ class ArtDirectorSentinel:
             color_avg = round(float(np.mean([r["dimensions"]["color_harmony"]["score"] for r in track_records])), 1)
             sync_avg = round(float(np.mean([r["dimensions"]["av_coherence"]["score"] for r in track_records])), 1)
             flow_avg = round(float(np.mean([r["dimensions"]["motion_smoothness"]["score"] for r in track_records])), 1)
+            cb_tripped = any(r.get("active_trims", {}).get("circuit_breaker") for r in track_records)
         else:
-            avg_score, min_score, max_score = 88.5, 82.0, 94.0
-            tqe_avg, aqe_avg = 89.2, 87.8
-            hist_avg, geom_avg, torque_avg, color_avg, sync_avg, flow_avg = 90.0, 88.0, 86.5, 89.0, 87.5, 87.0
+            # 誠實原則：未抽檢任何影格時嚴禁偽造高分，明確標記為 0.0 / UNVERIFIED
+            avg_score, min_score, max_score = 0.0, 0.0, 0.0
+            tqe_avg, aqe_avg = 0.0, 0.0
+            hist_avg, geom_avg, torque_avg, color_avg, sync_avg, flow_avg = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            cb_tripped = False
 
-        if avg_score >= 90.0:
-            seal = "✨ <b>STUDIO MASTER GRADE (發行典藏級)</b>"
-            badge = "🏆 卓越 (Grade S)"
-        elif avg_score >= 82.0:
-            seal = "💎 <b>COMMERCIAL GALLERY GRADE (商業畫廊級)</b>"
-            badge = "🎖️ 優良 (Grade A+)"
+        if inspected_count == 0:
+            seal = "⚠️ <b>UNVERIFIED (未抽檢任何影格，禁止放行)</b>"
+            badge = "⚠️ 未驗證 (UNVERIFIED)"
+            status_note = "本次匯出未執行有效影格像素抽檢，不可視為通過審美或技術門檻。"
+        elif cb_tripped or avg_score < 65.0 or min_score < 45.0:
+            seal = "❌ <b>REJECTED (技術把關未通過，攔截發行)</b>"
+            badge = "❌ 不及格 (FAIL)"
+            status_note = "偵測到嚴重曝光/黑屏熔斷或啟發式技術指標低於安全下限，請檢查預覽聯繫表後重新算繪。"
+        elif avg_score >= 88.0:
+            seal = "✅ <b>TECHNICAL GUARD PASSED (技術指標優良，待人工審美終審)</b>"
+            badge = "✅ 優良 (Tech A)"
+            status_note = "所有像素級啟發式技術指標皆在安全區間內；最終藝術審美仍須由創作者透過 6 格預覽聯繫表目視確認。"
+        elif avg_score >= 75.0:
+            seal = "✅ <b>TECHNICAL GUARD PASSED (技術指標合格，待人工審美終審)</b>"
+            badge = "✅ 合格 (Tech B)"
+            status_note = "技術指標達標，建議抽檢最低分片段並以目視確認構圖與光影。"
         else:
-            seal = "✅ <b>STANDARD RELEASE GRADE (合格發行級)</b>"
-            badge = "合格 (Grade A)"
+            seal = "⚠️ <b>CONDITIONAL WARNING (技術指標邊緣警告)</b>"
+            badge = "⚠️ 警告 (Tech C)"
+            status_note = "部分維度接近警告下限，建議微調曝光、彩度或節奏參數後重測。"
 
-        md_content = rf"""# 🏛️ AI 數位藝術總監品質驗收認證書 (Aesthetic Certificate)
+        def _dim_comment(val: float, name: str) -> str:
+            if inspected_count == 0:
+                return "未抽檢（無實測數據）"
+            if val >= 85.0:
+                return f"{name} 實測表現穩定（{val:.1f} 分），無顯著技術異常。"
+            if val >= 70.0:
+                return f"{name} 處於可接受區間（{val:.1f} 分），建議目視覆核。"
+            return f"⚠️ {name} 偏低（{val:.1f} 分），請檢查對應畫面是否過暗、雜亂或失衡。"
+
+        tqe_status = "⚠️ 未測" if inspected_count == 0 else ("✅ 通過" if tqe_avg >= 75.0 else "❌ 偏低")
+        aqe_status = "⚠️ 未測" if inspected_count == 0 else ("✅ 通過" if aqe_avg >= 75.0 else "❌ 偏低")
+
+        md_content = rf"""# 🛡️ SAVAP 像素級技術品質檢核報告 (Technical Frame Guard Report)
+
+> **誠實揭露聲明**：本報告所有指標皆為基於 OpenCV / NumPy 像素統計之**確定性啟發式技術遙測**（非 DOVER / VBench 神經網路模型），僅負責攔截黑屏、死白、色帶與過度失衡；**藝術審美終審必須搭配人工目視預覽聯繫表（Preview Gate）確認**。
 
 **作品曲目**：`{track_name}`  
-**規格解析度**：Native 4K UHD (3840×2160 @ 30fps) | 時長：{duration_sec:.1f} 秒 | 總幀數：{total_frames} 幀  
-**簽發機構**：AI Autonomous Art Director & QC Sentinel Task Force  
-**驗收狀態**：{seal}  
+**規格解析度**：Native 4K UHD (3840×2160) | 時長：{duration_sec:.1f} 秒 | 總幀數：{total_frames} 幀 | 實測抽檢幀數：{inspected_count} 幀  
+**檢核系統**：SAVAP Technical Frame Guard (Pixel Telemetry)  
+**檢核狀態**：{seal}  
 
 ---
 
-### 📊 綜合評分摘要
+### 📊 技術指標實測摘要
 
-| 評核指標 | 得分 | 參考水準 | 評定狀態 |
+| 評核指標 | 實測得分 | 參考下限 | 評定狀態 |
 | :--- | :---: | :---: | :---: |
-| **綜合美學指數 (Overall Score)** | **{avg_score} / 100** | $\ge 82.0$ | **{badge}** |
-| **技術品質指數 (DOVER TQE)** | **{tqe_avg} / 100** | $\ge 85.0$ | ✅ 通過 |
-| **藝術審美指數 (DOVER AQE)** | **{aqe_avg} / 100** | $\ge 80.0$ | ✅ 通過 |
-| **幀分最低峰值 (Min/Max)** | {min_score} / {max_score} | - | 穩定 |
+| **綜合技術啟發指數 (Heuristic Overall)** | **{avg_score} / 100** | $\ge 75.0$ | **{badge}** |
+| **曝光與幀穩指數 (Tech Heuristic TQE)** | **{tqe_avg} / 100** | $\ge 75.0$ | {tqe_status} |
+| **構圖與色度啟發指數 (Comp Heuristic AQE)** | **{aqe_avg} / 100** | $\ge 75.0$ | {aqe_status} |
+| **抽檢幀最低 / 最高分 (Min/Max)** | {min_score} / {max_score} | $\ge 45.0$ | {"熔斷觸發" if cb_tripped else ("未測" if inspected_count == 0 else "正常")} |
 
 ---
 
-### 🕸️ 六大維度深度體檢雷達
+### 🕸️ 六大像素統計維度實測
 
-| 維度名稱 | 平均得分 | 權重 | 藝術總監把關意見 |
+| 維度名稱 | 平均得分 | 權重 | 實測診斷意見 |
 | :--- | :---: | :---: | :--- |
-| **1. 曝光直方圖 (Zone System)** | {hist_avg} 分 | 20% | 陰影深度帶微光霧，死黑比例 $< 12\%$，零死白爆光，明暗雕塑感極佳。 |
-| **2. 3D 具象點雲顯著性 (Geometry)** | {geom_avg} 分 | 25% | 主體山脈/星盤幾何佔比約 35%~42%，法向量稜角銳利，無被波浪背景吞沒現象。 |
-| **3. 阿恩海姆力矩平衡 (Torque)** | {torque_avg} 分 | 15% | 視覺重量重心偏差 $< 6\%$，構圖呼吸感平衡，負空間自然。 |
-| **4. Oklab 色彩和聲 (Chroma)** | {color_avg} 分 | 15% | 莫蘭迪寶石級色度分佈，色相角緊湊和聲，無混濁灰泥色。 |
-| **5. 音畫動力學共振 (AV-Sync)** | {sync_avg} 分 | 15% | 重低音浮力響應精準，靜謐段落時間晶體低能速凍鎖定率 100%。 |
-| **6. 運鏡光流平滑度 (Smoothness)** | {flow_avg} 分 | 10% | 6-DOF 電影攝影機運鏡平滑無跳幀，跨分鏡漸變無撕裂。 |
+| **1. 曝光直方圖 (Zone System)** | {hist_avg} 分 | 20% | {_dim_comment(hist_avg, "曝光分佈")} |
+| **2. 邊緣顯著性比例 (Sobel Geometry)** | {geom_avg} 分 | 25% | {_dim_comment(geom_avg, "邊緣顯著性")} |
+| **3. 亮度重心力矩 (Luma Torque)** | {torque_avg} 分 | 15% | {_dim_comment(torque_avg, "視覺重心")} |
+| **4. Oklab 色彩和聲 (Chroma)** | {color_avg} 分 | 15% | {_dim_comment(color_avg, "色彩和聲")} |
+| **5. 音畫振幅共振 (AV-Sync)** | {sync_avg} 分 | 15% | {_dim_comment(sync_avg, "音畫響應")} |
+| **6. 幀間差分平滑度 (Frame Diff)** | {flow_avg} 分 | 10% | {_dim_comment(flow_avg, "幀間平滑度")} |
 
 ---
 
-### 🖋️ 數位藝術總監結案簽名
-> 「本作品全程通過 AI 數位藝術總監六維度無感抽檢與實時閉環微調。畫面兼具 3D 具象點雲之刀鋒銳度與體積流體之空靈大氣，完全吻合 Genie 4 生成式世界模型之美學巔峰標準，准予正式母帶封裝與 4K 發行。」
+### 🖋️ 系統檢核結論
+> {status_note}
 
-*認證生成時間：{time.strftime("%Y-%m-%d %H:%M:%S")}*
+*報告生成時間：{time.strftime("%Y-%m-%d %H:%M:%S")}*
 """
         with open(cert_path, "w", encoding="utf-8") as f:
             f.write(md_content)

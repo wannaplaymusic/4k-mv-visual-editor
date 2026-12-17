@@ -79,13 +79,6 @@ class MaestroTasteProfiler:
         self.save_profile()
         logger.info(f"Updated taste profile for published module: {name}")
 
-    def record_rejected_choice(self, item_type: str, item_id: str):
-        """創作者快速刷掉或跳過：輕微負向權重"""
-        weights_key = f"{item_type}_weights"
-        if weights_key in self.profile_data:
-            w = self.profile_data[weights_key].get(item_id, 0)
-            self.profile_data[weights_key][item_id] = max(-5, w - 1)
-            self.save_profile()
 
     def get_weighted_choice(self, candidates: list, item_type: str, serendipity: float = 0.20):
         """

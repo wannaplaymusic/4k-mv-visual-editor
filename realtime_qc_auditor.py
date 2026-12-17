@@ -1,6 +1,6 @@
 import logging
 import numpy as np
-from PIL import Image, ImageStat, ImageEnhance
+from PIL import Image
 from anti_collision_qc import AntiCollisionQC
 
 logger = logging.getLogger("StandaloneInjector.RealtimeQCAuditor")
@@ -27,22 +27,6 @@ class RealtimeRenderQCAuditor:
         self.anti_collision_qc = AntiCollisionQC(db_history_dir=db_history_dir, ssim_threshold=ssim_threshold)
         self.anti_collision = self.anti_collision_qc
 
-    def check_scene_collision(self, frame_bgr, reference_frames) -> bool:
-        """
-        使用 AntiCollisionQC 檢測當前畫面與參考分鏡畫面是否發生撞車 (高度重複)。
-        :return: True 表示偵測到撞車 (Collision Detected)，False 表示畫面唯一 (Unique)。
-        """
-        if frame_bgr is None or not reference_frames:
-            return False
-        frame_np = np.array(frame_bgr) if isinstance(frame_bgr, Image.Image) else frame_bgr
-        if isinstance(reference_frames, (np.ndarray, Image.Image)):
-            ref_list = [np.array(reference_frames) if isinstance(reference_frames, Image.Image) else reference_frames]
-        else:
-            ref_list = [np.array(r) if isinstance(r, Image.Image) else r for r in reference_frames if r is not None]
-        if not ref_list:
-            return False
-        is_unique = self.anti_collision_qc.validate_unique([frame_np], ref_list)
-        return not is_unique
 
     def audit_frame(self, frame_i, pil_img, t, is_beat, beat_energy, audio_feats, sec_name, music_energy):
         """

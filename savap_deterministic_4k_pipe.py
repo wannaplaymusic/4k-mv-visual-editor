@@ -10,13 +10,12 @@ SAVAP (Surreal-AudioVisual Asset Pipeline) Deterministic 4K 60FPS Offline Pipe
 
 import os
 import sys
-import time
 import shutil
 import subprocess
 import threading
 import collections
 import logging
-from typing import Optional, Tuple, Callable
+from typing import Optional, Tuple
 import numpy as np
 
 logger = logging.getLogger("SAVAP.Deterministic4KPipe")
@@ -338,44 +337,6 @@ class SAVAPDeterministic4KPipe:
         dithered = np.clip(srgb_f32 + noise, 0.0, 1.0)
         return np.round(dithered * 65535.0).astype("<u2")
 
-    def push_frame_linear_fp16(
-        self,
-        frame_linear: np.ndarray,
-        exposure: float = 1.0,
-        tonemap_mode: str = "agx",
-    ) -> bool:
-        """
-        推送 Linear FP16/FP32 幀至真 10-bit (rgb48le) FFmpeg 管線（帶 R2 STBN 時空藍噪聲）。
-        若管線處於舊版 rgba 模式，則自動無縫降級輸出 8-bit RGBA (1/256 級距 STBN)。
-        """
-        if not self.ffmpeg_process or not self.ffmpeg_process.stdin:
-            raise RuntimeError("FFmpeg 離線渲染進程未啟動")
-        if self.input_pix_fmt == "rgb48le":
-            rgb16 = np.ascontiguousarray(
-                self.convert_linear_fp16_to_rgb48le(
-                    frame_linear, exposure=exposure, frame_idx=self.frames_rendered, tonemap_mode=tonemap_mode
-                )
-            )
-            expected_size = self.width * self.height * 6
-            if rgb16.nbytes != expected_size:
-                raise ValueError(f"rgb48le 幀緩衝區大小不匹配: 期望 {expected_size} bytes，收到 {rgb16.nbytes} bytes")
-            try:
-                self.ffmpeg_process.stdin.write(memoryview(rgb16))
-                self.frames_rendered += 1
-                return True
-            except (BrokenPipeError, IOError) as e:
-                logger.error(f"FFmpeg 管道斷開: {e}")
-                return False
-        else:
-            rgb_lin = frame_linear[:, :, :3] if frame_linear.shape[2] > 3 else frame_linear
-            srgb_f32 = apply_tonemap(rgb_lin, mode=tonemap_mode, exposure=exposure)
-            h, w = srgb_f32.shape[:2]
-            stbn_tile = _roll_stbn_tile(self._dither_tile, frame_idx=self.frames_rendered)
-            noise = np.tile(stbn_tile, ((h + 255) // 256, (w + 255) // 256, 1))[:h, :w, :] * (1.0 / 256.0)
-            srgb8 = np.round(np.clip(srgb_f32 + noise, 0.0, 1.0) * 255.0).astype(np.uint8)
-            alpha = np.full((h, w, 1), 255, dtype=np.uint8)
-            rgba8 = np.concatenate([srgb8, alpha], axis=-1)
-            return self.push_frame_numpy(rgba8)
 
     def push_frame_numpy(self, frame_np: np.ndarray) -> bool:
         """支援傳入 NumPy 陣列 (H, W, 4)"""

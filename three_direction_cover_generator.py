@@ -17,11 +17,7 @@ frontend-design 八大極端錨點、claude-artisan 199 流派 Token 與 hallmar
 """
 
 import os
-import math
-import json
-import base64
-from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -149,6 +145,61 @@ class ThreeDirectionCoverGenerator:
         return Image.fromarray(canvas.astype(np.uint8))
 
     @classmethod
+    def _wrap_text_to_width(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        font: ImageFont.ImageFont,
+        max_width: int,
+        max_lines: int = 2,
+    ) -> list[str]:
+        """真實單詞邊界自動換行（依 textbbox 測量像素寬度，絕不從單字中間硬切）。"""
+        words = (text or "").split()
+        if not words:
+            return ["UNTITLED MASTER"]
+        lines: list[str] = []
+        current = words[0]
+        for word in words[1:]:
+            candidate = f"{current} {word}"
+            bbox = draw.textbbox((0, 0), candidate, font=font)
+            if (bbox[2] - bbox[0]) <= max_width:
+                current = candidate
+            else:
+                lines.append(current)
+                current = word
+                if len(lines) >= max_lines - 1:
+                    break
+        if len(lines) < max_lines:
+            # 納入剩餘未放進來的字（避免遺失）
+            used_count = sum(len(l.split()) for l in lines)
+            remaining = " ".join(words[used_count:])
+            if remaining:
+                lines.append(remaining)
+        return lines[:max_lines]
+
+    @classmethod
+    def _fit_title_font_and_lines(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        max_width: int,
+        base_size: int,
+        min_size: int = 40,
+        max_lines: int = 2,
+        mono: bool = False,
+        serif: bool = False,
+    ):
+        """自動調整字級與單詞換行，確保標題永不截斷、永不腰斬單字、永不超出外框。"""
+        for size in range(base_size, min_size - 1, -4):
+            font = cls._load_font(size, mono=mono, serif=serif)
+            lines = cls._wrap_text_to_width(draw, text, font, max_width, max_lines=max_lines)
+            fits = all((draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0]) <= max_width for ln in lines)
+            if fits:
+                return font, lines
+        font = cls._load_font(min_size, mono=mono, serif=serif)
+        return font, cls._wrap_text_to_width(draw, text, font, max_width, max_lines=max_lines)
+
+    @classmethod
     def render_direction_png(
         cls,
         direction_id: str,
@@ -156,13 +207,15 @@ class ThreeDirectionCoverGenerator:
         subtitle: str = "4K UHD PROCEDURAL AUDIO-VISUAL SUITE",
         bpm: float = 124.0,
         genre: str = "AMBIENT / TECHNO",
-        dover_score: float = 91.4,
+        dover_score: Optional[float] = None,
         aspect: str = "16:9",
         bg_image_path: Optional[str] = None,
         out_path: str = "cover_out.png"
     ) -> str:
         """
         為指定方向渲染高解析度 PNG 封面 (16:9 為 1920x1080，9:16 為 1080x1920)
+        - 使用真實 textbbox 單詞邊界換行與動態欄寬（消滅腰斬斷字與表格碰撞）
+        - 未傳入實測分數時誠實顯示 PENDING QC（絕不偽造 91.4 / S）
         """
         width, height = (1920, 1080) if aspect == "16:9" else (1080, 1920)
         meta = cls.DIRECTIONS_META.get(direction_id, cls.DIRECTIONS_META["swiss_grid"])
@@ -172,18 +225,24 @@ class ThreeDirectionCoverGenerator:
         mut_rgb = cls._hex_to_rgb(meta["muted_hex"])
 
         clean_title = (track_title or "UNTITLED MASTER").strip().upper()
-        if len(clean_title) > 28:
-            clean_title = clean_title[:28].rstrip()
+        qc_badge_val = f"TECH {float(dover_score):.1f}" if dover_score is not None else "PENDING HUMAN QC"
 
-        font_hero = cls._load_font(86 if aspect == "16:9" else 72, mono=(direction_id == "industrial_brutalist"), serif=(direction_id == "tarkovsky_auteur"))
-        font_h2 = cls._load_font(34, mono=(direction_id == "industrial_brutalist"))
-        font_mono = cls._load_font(22, mono=True)
-        font_micro = cls._load_font(18, mono=True)
+        font_mono = cls._load_font(22 if aspect == "16:9" else 20, mono=True)
+        font_micro = cls._load_font(18 if aspect == "16:9" else 16, mono=True)
 
         if direction_id == "swiss_grid":
-            img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(10, 10, 12), darken=0.55)
+            img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(12, 12, 15), darken=0.18)
             draw = ImageDraw.Draw(img)
             pad = 64
+            # 若無底圖，繪製克制的瑞士建築網格線與光學圓環（取代全黑空洞）
+            if not bg_image_path or not os.path.exists(bg_image_path):
+                cx_bg, cy_bg = width // 2, int(height * 0.36)
+                for r in (160, 260, 360):
+                    draw.ellipse([cx_bg - r, cy_bg - r, cx_bg + r, cy_bg + r], outline=(42, 45, 52), width=1)
+                draw.line([pad, cy_bg, width - pad, cy_bg], fill=(34, 37, 44), width=1)
+                draw.line([cx_bg, pad + 32, cx_bg, height - 420], fill=(34, 37, 44), width=1)
+                draw.ellipse([cx_bg - 12, cy_bg - 12, cx_bg + 12, cy_bg + 12], outline=acc_rgb, width=2)
+
             # 頂部瑞士紅粗橫樑 + 1px 白線
             draw.rectangle([pad, pad, width - pad, pad + 8], fill=acc_rgb)
             draw.line([pad, pad + 24, width - pad, pad + 24], fill=fg_rgb, width=2)
@@ -193,75 +252,116 @@ class ThreeDirectionCoverGenerator:
                 draw.line([cx - 10, cy, cx + 10, cy], fill=acc_rgb, width=2)
                 draw.line([cx, cy - 10, cx, cy + 10], fill=acc_rgb, width=2)
 
-            # 左側 1~8 欄：黑底實心塊 + 左側瑞士紅線
-            box_top = height - 390
-            box_right = int(width * 0.64)
-            draw.rectangle([pad, box_top, box_right, height - pad - 24], fill=bg_rgb, outline=fg_rgb, width=1)
-            draw.rectangle([pad, box_top, pad + 10, height - pad - 24], fill=acc_rgb)
+            if aspect == "16:9":
+                box_top = height - 390
+                box_right = int(width * 0.60)
+                idx_left = box_right + 24
+                idx_top = box_top
+                idx_right = width - pad
+                idx_bottom = height - pad - 24
+                title_box_bottom = idx_bottom
+            else:
+                # 9:16 豎屏採上下堆疊，避免右側表格擠壓爆框
+                box_top = height - 640
+                box_right = width - pad
+                title_box_bottom = height - 350
+                idx_left = pad
+                idx_top = title_box_bottom + 20
+                idx_right = width - pad
+                idx_bottom = height - pad - 24
 
-            draw.text((pad + 36, box_top + 28), f"[ + SWISS EDITORIAL // SAVAP 4K MASTER + ]", fill=acc_rgb, font=font_micro)
-            draw.text((pad + 36, box_top + 68), clean_title[:18], fill=fg_rgb, font=font_hero)
-            if len(clean_title) > 18:
-                draw.text((pad + 36, box_top + 168), clean_title[18:36], fill=fg_rgb, font=font_h2)
-            draw.text((pad + 36, height - pad - 76), subtitle, fill=mut_rgb, font=font_mono)
+            # 標題區塊
+            draw.rectangle([pad, box_top, box_right, title_box_bottom], fill=bg_rgb, outline=fg_rgb, width=1)
+            draw.rectangle([pad, box_top, pad + 10, title_box_bottom], fill=acc_rgb)
 
-            # 右側 9~12 欄：技術規格索引表
-            idx_left = box_right + 24
-            draw.rectangle([idx_left, box_top, width - pad, height - pad - 24], fill=bg_rgb, outline=fg_rgb, width=1)
+            draw.text((pad + 36, box_top + 26), "[ + SWISS EDITORIAL // SAVAP 4K MASTER + ]", fill=acc_rgb, font=font_micro)
+            title_max_w = (box_right - pad) - 72
+            font_hero, title_lines = cls._fit_title_font_and_lines(
+                draw, clean_title, title_max_w,
+                base_size=78 if aspect == "16:9" else 64,
+                min_size=38, max_lines=2, mono=False, serif=False,
+            )
+            line_y = box_top + 64
+            for ln in title_lines:
+                draw.text((pad + 36, line_y), ln, fill=fg_rgb, font=font_hero)
+                bbox = draw.textbbox((0, 0), ln, font=font_hero)
+                line_y += (bbox[3] - bbox[1]) + 16
+            draw.text((pad + 36, title_box_bottom - 48), subtitle, fill=mut_rgb, font=font_mono)
+
+            # 技術規格索引表（動態計算 key 最大寬度，徹底杜絕文字重疊）
+            draw.rectangle([idx_left, idx_top, idx_right, idx_bottom], fill=bg_rgb, outline=fg_rgb, width=1)
             specs = [
-                ("01 / GENRE", genre[:18].upper()),
+                ("01 / GENRE", genre[:20].upper()),
                 ("02 / TEMPO", f"{bpm:.1f} BPM"),
-                ("03 / FORMAT", "3840x2160 UHD"),
-                ("04 / QC GRADE", f"DOVER {dover_score:.1f} / S")
+                ("03 / FORMAT", "3840x2160 UHD" if aspect == "16:9" else "1080x1920 9:16"),
+                ("04 / QC GATE", qc_badge_val),
             ]
-            row_h = (height - pad - 24 - box_top) // 4
+            max_key_w = max(draw.textbbox((0, 0), k, font=font_micro)[2] for k, _ in specs)
+            val_x = idx_left + 24 + max_key_w + 28
+            row_h = (idx_bottom - idx_top) // 4
             for i, (k, v) in enumerate(specs):
-                ry = box_top + i * row_h
+                ry = idx_top + i * row_h
                 if i > 0:
-                    draw.line([idx_left, ry, width - pad, ry], fill=(60, 64, 72), width=1)
-                draw.text((idx_left + 20, ry + 18), k, fill=acc_rgb, font=font_micro)
-                draw.text((idx_left + 170, ry + 18), v, fill=fg_rgb, font=font_mono)
+                    draw.line([idx_left, ry, idx_right, ry], fill=(60, 64, 72), width=1)
+                text_y = ry + max(12, (row_h - 24) // 2)
+                draw.text((idx_left + 24, text_y), k, fill=acc_rgb, font=font_micro)
+                draw.text((val_x, text_y), v, fill=fg_rgb, font=font_mono)
 
         elif direction_id == "tarkovsky_auteur":
-            # 塔可夫斯基電影劇照風：保留最大畫面呼吸感，底部低地平線人文襯線排印
-            img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(16, 20, 26), darken=0.28)
+            img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(16, 20, 26), darken=0.18)
             draw = ImageDraw.Draw(img)
             pad = 84
-            # 上下電影遮幅細框線
             draw.line([pad, pad, width - pad, pad], fill=acc_rgb, width=1)
             draw.line([pad, height - pad, width - pad, height - pad], fill=acc_rgb, width=1)
 
             draw.text((pad, pad + 20), f"AUTEUR EDITION // {genre.upper()}", fill=acc_rgb, font=font_micro)
-            draw.text((width - pad - 280, pad + 20), f"4K UHD // {bpm:.0f} BPM", fill=fg_rgb, font=font_micro)
+            right_meta = f"4K UHD // {bpm:.0f} BPM"
+            rm_w = draw.textbbox((0, 0), right_meta, font=font_micro)[2]
+            draw.text((width - pad - rm_w, pad + 20), right_meta, fill=fg_rgb, font=font_micro)
 
-            # 底部三分之一處：沉穩襯線大標題
-            y_title = height - pad - 210
+            y_title = height - pad - 240
             draw.rectangle([pad, y_title - 24, width - pad, height - pad - 16], fill=(11, 13, 16))
             draw.line([pad, y_title - 24, pad + 180, y_title - 24], fill=acc_rgb, width=3)
-            draw.text((pad + 28, y_title + 4), clean_title[:20], fill=fg_rgb, font=font_hero)
-            draw.text((pad + 28, y_title + 112), f"{subtitle}   |   STUDIO QC {dover_score:.1f}", fill=acc_rgb, font=font_mono)
+            font_hero, title_lines = cls._fit_title_font_and_lines(
+                draw, clean_title, (width - 2 * pad) - 56,
+                base_size=76 if aspect == "16:9" else 60,
+                min_size=36, max_lines=2, serif=True,
+            )
+            ly = y_title + 4
+            for ln in title_lines:
+                draw.text((pad + 28, ly), ln, fill=fg_rgb, font=font_hero)
+                bbox = draw.textbbox((0, 0), ln, font=font_hero)
+                ly += (bbox[3] - bbox[1]) + 12
+            draw.text((pad + 28, height - pad - 60), f"{subtitle}   |   {qc_badge_val}", fill=acc_rgb, font=font_mono)
 
         else:
-            # Direction C: Industrial Terminal Brutalist
-            img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(6, 8, 10), darken=0.50)
+            img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(6, 8, 10), darken=0.22)
             draw = ImageDraw.Draw(img)
             pad = 56
-            # 硬邊偏移陰影框 (Brutalist 8px hard offset)
-            card_box = [pad, height - 360, width - pad - 12, height - pad - 12]
+            card_box = [pad, height - 380, width - pad - 12, height - pad - 12]
             shadow_box = [card_box[0] + 10, card_box[1] + 10, card_box[2] + 10, card_box[3] + 10]
             draw.rectangle(shadow_box, fill=acc_rgb)
             draw.rectangle(card_box, fill=(0, 0, 0), outline=fg_rgb, width=2)
 
-            # 頂部工業狀態帶
             draw.rectangle([pad, pad, width - pad, pad + 48], fill=(0, 0, 0), outline=fg_rgb, width=2)
             draw.rectangle([pad, pad, pad + 180, pad + 48], fill=acc_rgb)
             draw.text((pad + 18, pad + 12), "SAVAP // 4K", fill=(0, 0, 0), font=font_mono)
-            draw.text((pad + 204, pad + 12), f"TELEMETRY LOCKED   BPM:{bpm:.1f}   DOVER:{dover_score:.1f}   GENRE:{genre[:16].upper()}", fill=fg_rgb, font=font_mono)
+            draw.text((pad + 204, pad + 12), f"BPM:{bpm:.1f}   {qc_badge_val}   GENRE:{genre[:16].upper()}", fill=fg_rgb, font=font_mono)
 
-            draw.text((card_box[0] + 32, card_box[1] + 28), clean_title[:18], fill=fg_rgb, font=font_hero)
-            draw.rectangle([card_box[0] + 32, card_box[1] + 145, card_box[0] + 520, card_box[1] + 190], fill=acc_rgb)
-            draw.text((card_box[0] + 44, card_box[1] + 154), subtitle[:34], fill=(0, 0, 0), font=font_mono)
-            draw.text((card_box[0] + 32, card_box[1] + 216), f"RESOLUTION: 3840x2160 @ 30FPS   //   COLORSPACE: OKLAB HARMONIC", fill=mut_rgb, font=font_micro)
+            font_hero, title_lines = cls._fit_title_font_and_lines(
+                draw, clean_title, (card_box[2] - card_box[0]) - 64,
+                base_size=76 if aspect == "16:9" else 56,
+                min_size=36, max_lines=2, mono=True,
+            )
+            ly = card_box[1] + 28
+            for ln in title_lines:
+                draw.text((card_box[0] + 32, ly), ln, fill=fg_rgb, font=font_hero)
+                bbox = draw.textbbox((0, 0), ln, font=font_hero)
+                ly += (bbox[3] - bbox[1]) + 12
+            badge_y = max(ly + 12, card_box[1] + 170)
+            draw.rectangle([card_box[0] + 32, badge_y, min(card_box[2] - 32, card_box[0] + 560), badge_y + 42], fill=acc_rgb)
+            draw.text((card_box[0] + 44, badge_y + 9), subtitle[:36], fill=(0, 0, 0), font=font_mono)
+            draw.text((card_box[0] + 32, card_box[3] - 42), "RESOLUTION: 3840x2160 @ 30FPS   //   COLORSPACE: OKLAB HARMONIC", fill=mut_rgb, font=font_micro)
 
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         img.save(out_path, quality=95)
@@ -276,7 +376,7 @@ class ThreeDirectionCoverGenerator:
         subtitle: str = "4K UHD PROCEDURAL AUDIO-VISUAL SUITE",
         bpm: float = 124.0,
         genre: str = "AMBIENT / TECHNO",
-        dover_score: float = 91.4,
+        dover_score: Optional[float] = None,
         aspect: str = "16:9"
     ) -> Dict[str, Any]:
         """

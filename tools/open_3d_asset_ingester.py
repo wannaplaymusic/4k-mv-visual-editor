@@ -16,12 +16,9 @@
 =============================================================================
 """
 
-import os
-import sys
 import json
 import time
 import math
-import shutil
 import threading
 import urllib.request
 import urllib.error
@@ -1419,23 +1416,6 @@ class Open3DAssetIngester:
 
         t = threading.Thread(target=_worker, daemon=True, name=f"3DPrefetch_{lock_key}")
         t.start()
-
-    def prewarm_album_assets(self, allocations: List[Dict[str, Any]], async_mode: bool = False):
-        """
-        為整張專輯的排他分發結果預先熱身下載與烘焙所有 3D 資產
-        """
-        def _run_batch():
-            for item in allocations:
-                wm = item.get("world_matrix", "")
-                occ = int(item.get("occurrence_index", 0))
-                if wm and get_matrix_affinity_tier(wm) != "Tier-C":
-                    self.get_unique_baked_asset_for_matrix(wm, occurrence_index=occ, allow_network=True)
-
-        if async_mode:
-            t = threading.Thread(target=_run_batch, daemon=True, name="Album3DPrewarm")
-            t.start()
-        else:
-            _run_batch()
 
 
 def main():

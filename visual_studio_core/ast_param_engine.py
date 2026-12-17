@@ -1,5 +1,4 @@
 import re
-import math
 import logging
 
 logger = logging.getLogger("VisualStudio.ASTParamEngine")

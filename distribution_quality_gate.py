@@ -11,7 +11,7 @@ Shorts 9:16 / 三方向封面 / YouTube 發行」的端到端品質與美學閉�
 """
 
 from dataclasses import dataclass, asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 import numpy as np
 
 from saliency_eyetrace_bridge import SaliencyEyeTraceBridge
@@ -114,8 +114,17 @@ def evaluate_release_quality_gate(
     """
     if manual_override:
         return ReleaseGateDecision(approved=True, reason="人工覆寫核准放行 (manual_override=True)", manual_override=True)
-    if not isinstance(qc_report, dict):
-        return ReleaseGateDecision(approved=True, reason="未提供 QC 報告，依向下相容模式放行")
+    if not isinstance(qc_report, dict) or not qc_report:
+        return ReleaseGateDecision(
+            approved=False,
+            reason="⛔ 品質閘門攔截（Fail-Closed）：未提供有效 QC 檢核報告，禁止未檢核放行",
+        )
+    if qc_report.get("inspected_frames") == 0:
+        return ReleaseGateDecision(
+            approved=False,
+            reason="⛔ 品質閘門攔截（Fail-Closed）：抽檢影格數為 0，禁止放行",
+            total_score=0.0,
+        )
 
     trims = qc_report.get("active_trims") or {}
     if trims.get("circuit_breaker"):

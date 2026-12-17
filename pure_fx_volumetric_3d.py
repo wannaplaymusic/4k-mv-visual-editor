@@ -615,16 +615,6 @@ class VolumetricLightingEngine5Tier:
         raw = a * phase1 + (1.0 - a) * phase2
         return np.clip(raw * 0.42, 0.12, 2.85).astype(np.float32)
 
-    @staticmethod
-    def rayleigh_chromatic_transmittance(optical_depth: np.ndarray) -> np.ndarray:
-        """
-        瑞利散射波長選擇性消光 (Rayleigh Wavelength-Selective Extinction ~ 1/λ^4)：
-        為紅、綠、藍三波段配置符合大氣分子光學的消光係數向量 [0.28, 0.52, 1.0]，
-        自然激發電影級大氣透視 (Aerial Perspective) —— 遠景轉向冷青煙嵐，穿雲夕陽透射琥珀霞光！
-        """
-        sigma_rayleigh = np.array([0.28, 0.52, 1.0], dtype=np.float32)
-        tau_3d = optical_depth[:, :, None] * sigma_rayleigh[None, None, :]
-        return np.exp(-np.clip(tau_3d * 1.25, 0.0, 5.5)).astype(np.float32)
 
     @staticmethod
     def _spherical_to_vec(az_deg: float, el_deg: float) -> np.ndarray:

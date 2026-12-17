@@ -5,10 +5,9 @@ import math
 import time
 from typing import Optional
 
-# Disable web security & Chromium sandbox for QtWebEngine on macOS to prevent Mach port rendezvous crashes
-os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
+# Enable hardware GPU/WebGL acceleration for QtWebEngine WITHOUT disabling Same-Origin Policy (--disable-web-security removed)
 if "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ:
-    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--no-sandbox --disable-web-security --enable-gpu --ignore-gpu-blocklist --enable-webgl --enable-accelerated-2d-canvas --disable-gpu-vsync --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-timer-throttling"
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--enable-gpu --ignore-gpu-blocklist --enable-webgl --enable-accelerated-2d-canvas --disable-gpu-vsync --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-timer-throttling"
 import json
 import hashlib
 import logging
@@ -36,17 +35,11 @@ from PIL import Image
 
 from llm_director import LLMDirectorAgent
 from ai_incubator_tab import AIIncubatorTab
-from pixel_generator_tab import PixelModuleGeneratorTab
-from shorts_exporter_tab import ShortsExporterTab
-from surreal_collage_tab import SurrealCollageTab
-from youtube_uploader_tab import YouTubeUploaderTab
-from youtube_video_optimizer_tab import YouTubeVideoOptimizerTab
-from ambient_drone_studio_tab import AmbientDroneStudioTab
 from pure_fx_studio_tab import PureFXStudioTab
-from world_model_studio_tab import WorldModelStudioTab
 from custom_visuals_library_tab import CustomVisualsLibraryTab
 from batch_history_manager import BatchHistoryManager
 from timeline_widget import MultiTrackTimelineWidget
+from core.event_bus import get_global_event_bus
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -219,6 +212,7 @@ class AIDirectorCallSheetWidget(QFrame):
         self.timeline = MultiTrackTimelineWidget(self)
         self.timeline.setFixedHeight(125)
         self.timeline.setVisible(False)
+        self.timeline.time_seeked.connect(self._on_timeline_seeked)
         layout.addWidget(self.timeline)
 
         # 折疊式詳細清單控制列
@@ -257,6 +251,21 @@ class AIDirectorCallSheetWidget(QFrame):
             QListWidget::item { padding: 4px; border-bottom: 1px solid #18181b; }
         """)
         layout.addWidget(self.shots_list)
+
+    def _on_timeline_seeked(self, t_sec: float):
+        """響應多軌時間軸拖曳：同步播放頭、定位分鏡項目並發布至 SAVAPEventBus。"""
+        try:
+            self.timeline.set_current_time(t_sec)
+            for idx in range(self.shots_list.count()):
+                item = self.shots_list.item(idx)
+                if item and item.data(Qt.ItemDataRole.UserRole) is not None:
+                    start_t, end_t = item.data(Qt.ItemDataRole.UserRole)
+                    if start_t <= t_sec <= end_t:
+                        self.shots_list.setCurrentRow(idx)
+                        break
+            get_global_event_bus().publish("timeline.seeked", {"time_sec": float(t_sec)})
+        except Exception as e:
+            logger.debug(f"Timeline seek handler skipped: {e}")
 
     def _toggle_shots_list(self):
         is_vis = not self.shots_list.isVisible()
@@ -5347,6 +5356,20 @@ if (typeof p5 !== 'undefined') {
     window.energy = (punchLow + audioMid + audioHigh) / 3;
     window.beatEnergy = beatEnergy;
     window.isBeat = isBeat;
+    // Canonical SAVAP unified audio contract (synced with legacy window.__audioData for AI Incubator modules)
+    const _savapAudio = {
+      sub_bass: punchLow,
+      bass: punchLow,
+      mid: audioMid,
+      high: audioHigh,
+      beat_energy: beatEnergy,
+      drums: beatEnergy,
+      rms: (punchLow + audioMid + audioHigh) / 3,
+      is_beat: !!isBeat,
+      time: activeTime
+    };
+    window.SAVAP_AUDIO = _savapAudio;
+    window.__audioData = _savapAudio;
     
     let w = typeof width !== 'undefined' ? width : 1280;
     let h = typeof height !== 'undefined' ? height : 720;
@@ -7140,37 +7163,21 @@ class StandaloneInjectorApp(QMainWindow):
         self.left_tabs = QTabWidget(self)
         self.main_splitter.addWidget(self.left_tabs)
 
+        self.event_bus = get_global_event_bus()
         self.init_code_editor_tab()
         self.ai_incubator = AIIncubatorTab(self)
-        self.left_tabs.insertTab(1, self.ai_incubator, "🚀 AI 視覺資產 AI 孵化器")
+        self.left_tabs.insertTab(1, self.ai_incubator, "🚀 AI 視覺資產孵化器")
         self.custom_visuals_tab = CustomVisualsLibraryTab(main_window=self, parent=self)
-        self.left_tabs.insertTab(2, self.custom_visuals_tab, "📦 視覺模組資產庫 (custom_visuals)")
+        self.left_tabs.insertTab(2, self.custom_visuals_tab, "📦 視覺模組資產庫")
         self.custom_visuals_tab.moduleSelected.connect(self.preview_preset)
         self.init_renderer_tab()
-        self.pixel_generator = PixelModuleGeneratorTab(self)
-        self.left_tabs.addTab(self.pixel_generator, "👾 像素視覺模組生成器")
-        self.shorts_exporter = ShortsExporterTab(self)
-        self.left_tabs.addTab(self.shorts_exporter, "📱 YouTube Shorts 批量匯出")
-        self.surreal_collage = SurrealCollageTab(self)
-        self.left_tabs.addTab(self.surreal_collage, "🌌 超現實拼貼引擎")
-        self.youtube_uploader = YouTubeUploaderTab(self)
-        self.left_tabs.addTab(self.youtube_uploader, "📤 YouTube 自動發布")
-        self.youtube_optimizer = YouTubeVideoOptimizerTab(self)
-        self.left_tabs.addTab(self.youtube_optimizer, "🎯 YouTube 影片優化與批次維護")
-        self.ambient_studio = AmbientDroneStudioTab(self)
-        self.left_tabs.addTab(self.ambient_studio, "🫁 Ambient 沉浸心流工作台")
-        self.ambient_studio.moduleSelected.connect(self._on_ambient_module_selected)
-        self.ambient_studio.macroParametersChanged.connect(self._on_ambient_macro_changed)
         self.pure_fx_studio = PureFXStudioTab(self)
-        self.left_tabs.addTab(self.pure_fx_studio, "🌊 純特效自激生成工作台")
+        self.left_tabs.addTab(self.pure_fx_studio, "🧊 3D 程序化世界引擎 (Pure FX)")
         self.pure_fx_studio.presetSelected.connect(self._on_pure_fx_preset_synced)
         self.pure_fx_studio.parametersChanged.connect(self._on_pure_fx_params_synced)
         self.pure_fx_studio.audioLoaded.connect(self._on_pure_fx_audio_loaded)
         self.pure_fx_studio.albumFolderLoaded.connect(self._on_pure_fx_album_folder_loaded)
         self.pure_fx_studio.startPureFXRenderRequested.connect(self._on_pure_fx_start_render)
-
-        self.world_model_studio = WorldModelStudioTab(self)
-        self.left_tabs.addTab(self.world_model_studio, "🌐 世界模型 4K MV 生成工廠")
 
         # ----------------------------------------------------
         # Right Panel (Sandbox & Console)
@@ -7179,21 +7186,20 @@ class StandaloneInjectorApp(QMainWindow):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(10, 0, 0, 0)
         
-        sandbox_title = QLabel("🌐 視覺特效即時沙盒 (16:9 Live Sandbox)", right_panel)
+        sandbox_title = QLabel("🌐 視覺特效即時沙盒 (16:9 Isolated Sandbox)", right_panel)
         sandbox_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #10b981;")
         right_layout.addWidget(sandbox_title)
 
-        # WebEngine sandbox
+        # WebEngine sandbox (isolated via 127.0.0.1 HTTP server; local file:// access disabled)
         self.web_view = QWebEngineView(right_panel)
         self.web_page = CustomWebEnginePage(self.handle_js_log, self.web_view)
         self.web_view.setPage(self.web_page)
         self.setup_web_sandbox(self.web_view)
         
-        # Configure settings to allow local content to access remote URLs (CORS bypass)
         settings = self.web_view.settings()
-        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.AllowRunningInsecureContent, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.AllowRunningInsecureContent, False)
         
         self.web_view.page().setBackgroundColor(QColor(11, 11, 14))
         self.web_view.setStyleSheet("border: 1px solid #27272a; border-radius: 8px; background-color: #0b0b0e;")
@@ -17130,9 +17136,8 @@ function draw() {
             content.append("")
             
             # 1. YOUTUBE LONG-FORM VIDEO
-            from youtube_uploader_engine import MetadataParser
-            raw_long_title = f"{song} - {artist} | 4K p5.js 音畫互動 MV (Audio-Reactive Visualizer / VJ Loop)"
-            safe_long_title, _ = MetadataParser.smart_truncate_title(raw_long_title, 100)
+            raw_long_title = f"{song} - {artist} | 4K Audio-Reactive Visualizer"
+            safe_long_title = (raw_long_title[:97] + "...") if len(raw_long_title) > 100 else raw_long_title
 
             content.append("--- [1] YOUTUBE LONG-FORM VIDEO ---")
             content.append("Title:")
@@ -19398,10 +19403,6 @@ class CleanupModeDialog(QDialog):
 
 
 def main():
-    if "--no-sandbox" not in sys.argv:
-        sys.argv.append("--no-sandbox")
-    if "--disable-web-security" not in sys.argv:
-        sys.argv.append("--disable-web-security")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     

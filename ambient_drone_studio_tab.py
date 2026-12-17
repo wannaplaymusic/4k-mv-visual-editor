@@ -14,21 +14,31 @@ SENTINEL-CHRONOS: Ambient & Drone Dedicated Studio Tab (Pro)
 import os
 import json
 import logging
-from typing import Dict, List, Any, Optional
+from typing import List, Optional
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider,
-    QPushButton, QComboBox, QListWidget, QListWidgetItem,
-    QGroupBox, QFrame, QSplitter, QProgressBar, QSizePolicy,
-    QFileDialog
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QSlider,
+    QPushButton,
+    QComboBox,
+    QListWidget,
+    QListWidgetItem,
+    QGroupBox,
+    QFrame,
+    QProgressBar,
+    QSizePolicy,
+    QFileDialog,
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QUrl
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer
+from PyQt6.QtGui import QFont
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 from ambient_module_compatibility_gate import AmbientModuleCompatibilityGate
 from ambient_chronos_director import AmbientChronosDirector
-from ambient_ai_director_bridge import AmbientCognitiveDirectorBridge, VisualPolyphonyTrio
+from ambient_ai_director_bridge import AmbientCognitiveDirectorBridge
 from ambient_polyphony_compositor import AmbientPolyphonyCompositor
 
 logger = logging.getLogger("VisualStudio.AmbientStudioTab")

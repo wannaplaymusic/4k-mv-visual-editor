@@ -7,7 +7,7 @@ import os
 import json
 import re
 import hashlib
-from typing import Dict, Any, List, Set, Tuple
+from typing import Dict, Any, List
 
 WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CUSTOM_VISUALS_DIR = os.path.join(WORKSPACE_DIR, "custom_visuals")

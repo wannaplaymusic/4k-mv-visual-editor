@@ -14,14 +14,12 @@ SENTINEL: Cognitive Adaptive Cinematography Director (CACD 2.0)
   - 全局香農熵動態帶寬控制 (2.6 <= H <= 3.6)
 """
 
-import os
 import re
 import json
 import zlib
 import logging
-import time
 import math
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
 import urllib.request
 import urllib.error
 

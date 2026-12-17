@@ -11,9 +11,7 @@ CINEDANCE 鏡頭編譯系統 (Cinedance Shot Compilation Engine)
 
 import math
 import logging
-from typing import Dict, Any, List, Optional, Tuple, Union
-import numpy as np
-from PIL import Image
+from typing import Dict, Any, List, Optional, Tuple
 
 try:
     import cv2
@@ -435,34 +433,6 @@ class CinedanceShotCompiler:
             "risk_audit": risk_meta,
             "compiled_prompt_block": compiled_ai_prompt
         }
-
-    @classmethod
-    def apply_spatial_kinetic_breathing(
-        cls,
-        img: Union[np.ndarray, Image.Image],
-        t: float = 0.0,
-        composite_tension: float = 0.5,
-        beat_energy: float = 0.0,
-        fov_deg: float = 50.0
-    ) -> Union[np.ndarray, Image.Image]:
-        """
-        根據動態 FOV 與空間拉簧張力施加輕量空間呼吸縮放，支援直接傳入 np.ndarray 或 PIL.Image 並回傳相同型別。
-        """
-        is_pil = isinstance(img, Image.Image)
-        img_np = np.array(img) if is_pil else img
-        if img_np is None or img_np.size == 0 or cv2 is None:
-            return img
-
-        h, w = img_np.shape[:2]
-        fov_factor = (50.0 - float(fov_deg)) / 100.0
-        breath = 1.0 + math.sin(t * 1.2) * 0.015 * (0.5 + composite_tension) + beat_energy * 0.02 + fov_factor * 0.03
-        scale = max(0.92, min(1.12, breath))
-        if abs(scale - 1.0) < 1e-3:
-            return Image.fromarray(img_np) if is_pil else img_np
-
-        M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, scale)
-        warped = cv2.warpAffine(img_np, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-        return Image.fromarray(warped) if is_pil else warped
 
 
 CineDanceCompiler = CinedanceShotCompiler

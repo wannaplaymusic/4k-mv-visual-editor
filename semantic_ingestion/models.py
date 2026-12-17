@@ -4,7 +4,7 @@ SENTINEL: Visual Module Expressive Ontology & Semantic Profile Data Models
 定義模組心靈狀態、象徵意義、幾何拓撲與感知色彩的 Pydantic 規範
 """
 
-from typing import List, Dict, Any, Optional, Literal
+from typing import List
 from pydantic import BaseModel, Field
 
 class ColorAesthetics(BaseModel):

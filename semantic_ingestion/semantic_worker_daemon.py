@@ -11,10 +11,9 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-web-security --enable-webg
 
 import sys
 import json
-import time
 import argparse
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List
 import numpy as np
 import cv2
 

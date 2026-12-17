@@ -42,10 +42,6 @@ class CreationWizard:
     def get_current_step_info(self) -> dict:
         return self.STEPS[self.current_step - 1]
 
-    def go_to_step(self, step_number: int) -> dict:
-        if 1 <= step_number <= len(self.STEPS):
-            self.current_step = step_number
-        return self.get_current_step_info()
 
     def next_step(self) -> dict:
         if self.current_step < len(self.STEPS):

@@ -1,4 +1,3 @@
-import math
 import logging
 
 logger = logging.getLogger("VisualStudio.MaestroAcousticMirror")

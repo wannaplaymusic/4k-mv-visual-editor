@@ -5,7 +5,6 @@ Hydrate Expressive Profiles for Visual Modules (M2.1 Implementation)
 """
 import os
 import json
-import re
 import datetime
 from typing import Dict, Any
 

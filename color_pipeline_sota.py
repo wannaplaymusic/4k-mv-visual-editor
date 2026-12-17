@@ -13,7 +13,6 @@ SOTA Linear Color, Tone Mapping & Spatiotemporal Blue Noise (STBN) Dithering Pip
    消除 16-bit HDR 轉 8-bit 輸出時因 sRGB OETF 縮減約 14% 階數造成的暗場色階斷層 (Banding)
 """
 
-import math
 from typing import Literal, Optional
 import numpy as np
 
@@ -85,14 +84,6 @@ def oklab_to_linear_srgb(oklab: np.ndarray) -> np.ndarray:
     lms_cbrt = np.tensordot(lab, _M_OKLAB_TO_LMS.T, axes=([-1], [0]))
     lms = lms_cbrt * lms_cbrt * lms_cbrt
     return np.tensordot(lms, _M_LMS_TO_LINRGB.T, axes=([-1], [0])).astype(np.float32)
-
-
-def oklab_lerp_srgb(srgb_a: np.ndarray, srgb_b: np.ndarray, t: float) -> np.ndarray:
-    """於 Oklab 感知均勻空間平滑插值兩個 [0, 1] sRGB 色彩/影像，避免藍白偏紫與明度突變"""
-    lab_a = linear_srgb_to_oklab(srgb_to_linear(srgb_a))
-    lab_b = linear_srgb_to_oklab(srgb_to_linear(srgb_b))
-    lab_mix = lab_a * (1.0 - float(t)) + lab_b * float(t)
-    return linear_to_srgb(np.clip(oklab_to_linear_srgb(lab_mix), 0.0, 1.0))
 
 
 # ==============================================================================

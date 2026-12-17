@@ -16,7 +16,7 @@ SENTINEL-CHRONOS: Tri-Layer Visual Polyphony Compositor for Ambient / Drone Syst
 
 import math
 import logging
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Optional, Tuple
 import numpy as np
 import cv2
 

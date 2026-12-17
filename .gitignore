@@ -16,6 +16,10 @@ temp_audio/
 # Logs & Temporary files
 logs/
 youtube_credentials/
+social_browser_profile/
+client_secrets*.json
+token_*.json
+ai_engine_config.json
 *.log
 *.log.*
 *.txt

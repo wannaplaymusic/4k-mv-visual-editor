@@ -6,10 +6,9 @@ SAVAP (Surreal-AudioVisual Asset Pipeline) Universal Asset Schema
 Socket Affordance (幾何插槽) 與音視頻運動學預設 (Dynamics Preset)。
 """
 
-import json
 import uuid
 import hashlib
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Tuple
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 

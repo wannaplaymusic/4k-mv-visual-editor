@@ -16,8 +16,7 @@ SENTINEL-HARDTECHNO: Hard Techno & Industrial Module Compatibility Gate
 import os
 import json
 import logging
-import re
-from typing import Dict, List, Any, Optional, Set, Tuple
+from typing import Dict, List, Any, Optional, Set
 
 logger = logging.getLogger("VisualStudio.HardTechnoCompatibilityGate")
 

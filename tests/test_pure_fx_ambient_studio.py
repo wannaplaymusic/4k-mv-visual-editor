@@ -105,7 +105,7 @@ class TestPureFXAmbientStudio(unittest.TestCase):
         with open(main_path, "r", encoding="utf-8") as f:
             main_src = f.read()
         self.assertIn("from pure_fx_studio_tab import PureFXStudioTab", main_src)
-        self.assertIn("🌊 純特效自激生成工作台", main_src)
+        self.assertIn("🧊 3D 程序化世界引擎 (Pure FX)", main_src)
         self.assertIn("_on_pure_fx_preset_synced", main_src)
         self.assertIn("_on_pure_fx_start_render", main_src)
 

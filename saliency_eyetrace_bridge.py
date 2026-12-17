@@ -1,7 +1,7 @@
 import math
 import zlib
 import logging
-from typing import Dict, Any, Tuple, Optional, List
+from typing import Dict, Any, Optional
 
 try:
     import numpy as np
@@ -123,50 +123,14 @@ class SaliencyEyeTraceBridge:
             px_res = cls.compute_frame_saliency(preview_frame_rgb)
             if px_res.get("confidence", 0.0) >= 0.35:
                 return px_res
-        mid_lower = str(module_id or "").lower()
-        mid_crc = zlib.crc32(mid_lower.encode('utf-8'))
-        # 1. 中心對稱隧道/旋渦/萬花筒/引力場 -> 強中心匯聚，帶微小動態偏心
-        if any(k in mid_lower for k in ("tunnel", "vortex", "mandala", "sphere", "orb", "blackhole", "torus", "radial")):
-            phase = (mid_crc % 360) * (math.pi / 180.0) + section_index * 1.1
-            r = 0.06 + 0.08 * tension
-            return {
-                "cx": round(0.5 + r * math.cos(phase), 4),
-                "cy": round(0.5 + r * math.sin(phase), 4),
-                "confidence": 0.88,
-                "mode": "radial_convergence"
-            }
-        # 2. 地形/水平線/波浪/山脈 -> 視覺重心偏下黃金分割線 (cy ~ 0.618)
-        if any(k in mid_lower for k in ("terrain", "wave", "landscape", "horizon", "ocean", "sea", "mountain", "grid")):
-            h_hash = ((mid_crc >> 4) % 100) / 100.0
-            cx = 0.35 + 0.30 * h_hash
-            cy = 0.58 + 0.08 * math.sin(section_index * 1.7)
-            return {
-                "cx": round(cx, 4),
-                "cy": round(cy, 4),
-                "confidence": 0.82,
-                "mode": "horizon_thirds"
-            }
-        # 3. 依據黃金分割四焦點與心理張力進行確定性相空間分佈
-        golden_anchors = [
-            (0.382, 0.382),
-            (0.618, 0.382),
-            (0.618, 0.618),
-            (0.382, 0.618),
-            (0.280, 0.500),
-            (0.720, 0.500),
-        ]
-        combo_crc = zlib.crc32(f"{mid_lower}_{psychological_state}".encode('utf-8'))
-        anchor_idx = (combo_crc + section_index * 2) % len(golden_anchors)
-        base_cx, base_cy = golden_anchors[anchor_idx]
-        jitter_angle = (mid_crc % 628) / 100.0
-        spread = 0.04 + 0.12 * tension
-        cx = max(0.15, min(0.85, base_cx + spread * math.cos(jitter_angle)))
-        cy = max(0.15, min(0.85, base_cy + spread * math.sin(jitter_angle)))
+        # 誠實退化：無實測像素影格時，禁止用 crc32 雜湊偽造 0.76~0.88 高信心座標，
+        # 明確回傳中心預設值並標記 confidence=0.0 / mode="unmeasured_neutral_center"。
         return {
-            "cx": round(cx, 4),
-            "cy": round(cy, 4),
-            "confidence": 0.76,
-            "mode": "golden_ratio_trajectory"
+            "cx": 0.5,
+            "cy": 0.5,
+            "confidence": 0.0,
+            "mode": "unmeasured_neutral_center",
+            "is_estimated": True,
         }
 
     @classmethod

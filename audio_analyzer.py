@@ -5,7 +5,6 @@ import logging
 import hashlib
 import queue
 import threading
-import colorsys
 from typing import Dict, List, Tuple, Optional
 
 import numpy as np
@@ -255,7 +254,6 @@ class HarmonicChordAnalyzer:
             qualities.append(q)
 
         return chord_names, qualities
-
 
 
 # =====================================================================
@@ -1144,19 +1142,6 @@ class AudioBeatDetector:
                 'top_candidates': [(name, 0.75)]
             }
 
-    def generate_storyboard(self, duration: float, filter_dynamics: dict, genre: str = 'generic', beat_timestamps: list = None, genre_telemetry: dict = None) -> list:
-        """向下相容接口，內部調用先進之 SSM 分割演算法"""
-        times = filter_dynamics.get('times', [])
-        fake_mag = np.zeros((128, max(len(times), 10)))
-        return self._segment_structure_ssm(
-            S_mag=fake_mag,
-            times=times,
-            duration=duration,
-            dynamics=filter_dynamics,
-            bpm=120.0,
-            beat_times=beat_timestamps,
-            genre_telemetry=genre_telemetry
-        )
 
     def cleanup(self):
         for file_path in self.downloaded_files:

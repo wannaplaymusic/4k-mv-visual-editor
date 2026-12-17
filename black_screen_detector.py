@@ -1,21 +1,26 @@
 import os
 import sys
-import re
 import json
-import random
-import time
 import shutil
 import datetime
 import gc
 
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
-    QLabel, QProgressBar, QTextEdit, QMessageBox, QWidget, QApplication
+    QDialog,
+    QVBoxLayout,
+    QHBoxLayout,
+    QPushButton,
+    QLabel,
+    QProgressBar,
+    QTextEdit,
+    QMessageBox,
+    QWidget,
+    QApplication,
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
-from PyQt6.QtCore import Qt, QUrl, QTimer, QEventLoop
-from PyQt6.QtGui import QTextCursor, QFont, QImage
+from PyQt6.QtCore import QUrl, QTimer
+from PyQt6.QtGui import QTextCursor, QFont
 
 # 取得 workspace 目錄路徑
 workspace_dir = os.path.dirname(os.path.abspath(__file__))

@@ -12,14 +12,11 @@
 =============================================================================
 """
 
-import os
-import sys
 import json
-import time
 import urllib.request
 import urllib.error
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Tuple
 
 
 class RemoteRenderClient:
@@ -107,12 +104,3 @@ class RemoteRenderClient:
             pass
         return {"state": "DISCONNECTED", "message": "失去節點訊號"}
 
-    def cancel_task(self, timeout: float = 3.0) -> bool:
-        """遠端中斷當前任務"""
-        endpoint = f"{self.node_url}/cancel"
-        try:
-            req = urllib.request.Request(endpoint, data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status == 200
-        except Exception:
-            return False

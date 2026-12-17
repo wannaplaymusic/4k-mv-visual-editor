@@ -6,7 +6,6 @@ Engine Registry & Dynamic Discovery
 """
 
 import os
-import sys
 import importlib
 import logging
 from typing import Dict, List, Optional

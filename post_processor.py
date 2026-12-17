@@ -4,7 +4,7 @@ import random
 import logging
 from typing import Optional, Dict, Any, List
 import numpy as np
-from PIL import Image, ImageDraw, ImageChops
+from PIL import Image, ImageChops
 
 import json
 import time
@@ -1464,7 +1464,6 @@ class FluidSimulator:
             return img_np
 
 
-
 class PostProcessor:
     """工業級 4K VJ 多通道音視互動後製特效矩陣引擎 (全 38 種特效矩陣完全體)"""
     def __init__(self, seed_string=None, genre='generic', used_themes=None, **kwargs):
@@ -2035,7 +2034,6 @@ class PostProcessor:
             return feature_mask
         except Exception:
             return np.ones((h, w), dtype=np.float32) * 0.5
-
 
 
     def process(self, img, t, is_beat, beat_energy, audio_feats, fx_flags, fx_prob=0.25, fx_intensity=0.5, adaptive_modulation=True, section_name='Verse', section_progress=0.0, genre='Generic'):
@@ -3164,27 +3162,6 @@ class PostProcessor:
             img_np = cv2.resize(img_np, original_size, interpolation=cv2.INTER_LANCZOS4)
 
         return Image.fromarray(img_np)
-
-    def get_emergent_physics_engines(self) -> Dict[str, Any]:
-        """延遲載入並快取 emergent_physics_engine 實例供自訂 FX 與 4K 渲染節點即時調用"""
-        if not hasattr(self, '_emergent_engines') or self._emergent_engines is None:
-            try:
-                from emergent_physics_engine import (
-                    CurlNoiseFluidField,
-                    GrayScottReactionDiffusion,
-                    AudioBifurcationAttractor,
-                    ParticleLifeSwarmalator,
-                )
-                self._emergent_engines = {
-                    'curl_noise': CurlNoiseFluidField(freq=1.2),
-                    'gray_scott': GrayScottReactionDiffusion(height=128, width=128),
-                    'attractor': AudioBifurcationAttractor(model='aizawa', num_particles=4096),
-                    'swarmalator': ParticleLifeSwarmalator(num_particles=192, num_species=4),
-                }
-            except Exception as _ee:
-                logger.debug(f"Emergent physics engine init skipped: {_ee}")
-                self._emergent_engines = {}
-        return self._emergent_engines
 
 
     def apply_barrel_distortion(self, img_np, k1, k2):
@@ -6189,7 +6166,6 @@ class PostProcessor:
         except Exception as e:
             logger.error(f"Dolly Zoom error: {e}")
             return img_np
-
 
 
     # ═══════════════════════════════════════════════════════════════
@@ -9240,7 +9216,6 @@ class PostProcessor:
             return img_np
 
 
-
 def apply_advanced_transition(pil_a, pil_b, progress, trans_type='displacement', intensity=0.5, is_beat=False, beat_energy=0.0, wipe_pattern='diagonal_tl_br', chord_color_hex='#0a0a0c', **kwargs):
     """
     Apply advanced OpenCV/NumPy transition blending between two PIL Images.
@@ -9806,8 +9781,6 @@ class SongProceduralFluidEngine:
             return Image.new("RGBA", (w, h), (15, 15, 25, 255))
 
 
-
-
 class AcousticExcitationSource:
     """
     聲學微擾動初值激勵源 (Acoustic Micro-Perturbation & Ganzfeld Excitation Source)
@@ -10236,11 +10209,6 @@ class AutonomousPureFXEngine:
         self.apply_genome(genome, audio_telemetry=audio_telemetry, total_duration=total_duration)
         return genome
 
-    def clear_genome(self, preset_id: str = 'turrell_ganzfeld'):
-        self.genome = None
-        self.genome_excitation = None
-        self.director_bridge = None
-        self.set_preset(preset_id if preset_id in self.AUTOPOIETIC_PRESETS else 'turrell_ganzfeld')
 
     def current_fx_stack(self, section_name: str = 'Verse') -> List[str]:
         if self.genome is not None:
@@ -10668,9 +10636,3 @@ class AutonomousPureFXEngine:
         }
         return safe_out
 
-    def render_pil_frame(self, w: int = 1280, h: int = 720, t: float = 0.0,
-                         is_beat: bool = False, beat_energy: float = 0.4,
-                         audio_feats: Optional[Dict[str, Any]] = None,
-                         section_name: str = 'Verse') -> Image.Image:
-        rgb_np = self.render_frame(w, h, t, is_beat, beat_energy, audio_feats, section_name)
-        return Image.fromarray(rgb_np, "RGB").convert("RGBA")

@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import math
-import time
 import zlib
 import random
 import os
@@ -68,9 +67,6 @@ class BanditInventorySelector:
             self.pinned_modules.discard(key)
             self.banned_modules.add(key)
 
-    def clear_sovereignty(self) -> None:
-        self.pinned_modules.clear()
-        self.banned_modules.clear()
 
     def select_diverse_subset_dpp(
         self,

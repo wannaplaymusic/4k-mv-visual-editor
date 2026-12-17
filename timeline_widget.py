@@ -1,9 +1,5 @@
-import os
-import math
 import numpy as np
-from PyQt6.QtWidgets import (
-    QWidget, QHBoxLayout, QLabel, QFrame, QSizePolicy
-)
+from PyQt6.QtWidgets import QWidget, QSizePolicy
 from PyQt6.QtCore import Qt, QRect, QPointF, pyqtSignal
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPixmap
 

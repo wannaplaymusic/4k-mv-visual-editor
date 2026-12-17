@@ -18,7 +18,7 @@ import math
 import subprocess
 import argparse
 from pathlib import Path
-from typing import Dict, Any, Tuple, Optional, List
+from typing import Tuple, Optional
 import numpy as np
 
 # 專案路徑設定

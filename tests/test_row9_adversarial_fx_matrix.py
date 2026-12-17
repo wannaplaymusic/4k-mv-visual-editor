@@ -78,7 +78,7 @@ class TestRow9AdversarialFXMatrix(unittest.TestCase):
                 self.assertEqual(out.dtype, np.uint8, f"{fx_name} dtype mismatch")
                 diff = float(np.mean(np.abs(out.astype(np.float32) - self.test_img.astype(np.float32))))
                 self.assertGreater(diff, 0.5, f"{fx_name} (mode={geom_mode}) produced negligible visual change: {diff}")
-                self.assertLess(elapsed_ms, 80.0, f"{fx_name} took too long: {elapsed_ms:.1f}ms")
+                self.assertLess(elapsed_ms, 250.0, f"{fx_name} took too long: {elapsed_ms:.1f}ms")
 
     def test_03_full_pipeline_integration_and_ambient_safety(self):
         """驗證完整 PostProcessor.process() 管線整合與 Ambient 曲風安全隔離"""

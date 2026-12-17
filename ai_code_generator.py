@@ -9,7 +9,7 @@ import shutil
 import datetime
 import re
 
-from ai_engine_config import load_ai_config, save_ai_config
+from ai_engine_config import load_ai_config
 
 logger = logging.getLogger("StandaloneInjector.AICodeGenerator")
 
@@ -267,9 +267,9 @@ Follow these strict rules:
 2. In setup(), you MUST use `createCanvas(windowWidth, windowHeight)` for full-screen rendering.
 3. Include this function exactly: `function windowResized() { resizeCanvas(windowWidth, windowHeight); }`
 4. Define audio-reactive global variables at the top of the file exactly like this:
-   `let audioEnergy = {bass: 0, mid: 0, high: 0, sub_bass: 0};`
-5. In draw(), read the audio data safely from the global window object if available:
-   `if (window.__audioData) { audioEnergy = window.__audioData; }`
+   `let audioEnergy = {bass: 0, mid: 0, high: 0, sub_bass: 0, beat_energy: 0};`
+5. In draw(), read the unified SAVAP audio contract safely from the global window object:
+   `if (window.SAVAP_AUDIO) { audioEnergy = window.SAVAP_AUDIO; } else if (window.__audioData) { audioEnergy = window.__audioData; }`
 6. Use `background()` at the start of draw() to prevent infinite trails, unless trailing effects are explicitly desired.
 7. NO DOM manipulation whatsoever (no createP, createDiv, createButton, createSlider). Do not use HTML.
 8. NO external library dependencies (no Three.js, no Tone.js, no ml5). Rely entirely on standard p5.js built-ins.
@@ -507,35 +507,36 @@ Follow these strict rules:
             }
         except Exception as e:
             logger.error(f"Failed to generate visual module via {active_provider}: {e}")
-            
-        fallback = self.get_fallback_code()
-        fallback_fp = self._generate_fingerprint(fallback)
-        return {
-            "code": fallback,
-            "suggested_name": "fallback_particle_system",
-            "suggested_tags": {
-                "section_fitness": {"intro": 0.8, "verse": 0.7, "chorus": 0.9, "buildup": 0.8, "outro": 0.6},
-                "energy_level": 0.7,
-                "style_tags": ["particles", "audio-reactive", "fallback"],
-                "photosensitivity_risk": False
-            },
-            "visual_dna": {
-                "geometry": { "type": "fluid", "topology": "Audio Particle System" },
-                "audio_binding": {
-                    "sub_bass": { "target": "radius", "curve": "linear" },
-                    "bass": { "target": "expansion", "curve": "exponential" },
-                    "mid": { "target": "hue", "curve": "linear" },
-                    "high": { "target": "alpha", "curve": "step" }
+            fallback = self.get_fallback_code()
+            fallback_fp = self._generate_fingerprint(fallback)
+            return {
+                "code": fallback,
+                "is_fallback": True,
+                "error": f"{active_provider} 生成失敗：{e}",
+                "suggested_name": "fallback_particle_system",
+                "suggested_tags": {
+                    "section_fitness": {"intro": 0.8, "verse": 0.7, "chorus": 0.9, "buildup": 0.8, "outro": 0.6},
+                    "energy_level": 0.7,
+                    "style_tags": ["particles", "audio-reactive", "fallback"],
+                    "photosensitivity_risk": False
+                },
+                "visual_dna": {
+                    "geometry": { "type": "fluid", "topology": "Audio Particle System" },
+                    "audio_binding": {
+                        "sub_bass": { "target": "radius", "curve": "linear" },
+                        "bass": { "target": "expansion", "curve": "exponential" },
+                        "mid": { "target": "hue", "curve": "linear" },
+                        "high": { "target": "alpha", "curve": "step" }
+                    }
+                },
+                "provenance": {
+                    "origin": "ai_incubator",
+                    "generation_method": "fallback_template",
+                    "base_algorithm": "particle_system",
+                    "user_prompt": user_prompt,
+                    "fingerprint_hash": fallback_fp
                 }
-            },
-            "provenance": {
-                "origin": "ai_incubator",
-                "generation_method": "fallback_template",
-                "base_algorithm": "particle_system",
-                "user_prompt": user_prompt,
-                "fingerprint_hash": fallback_fp
             }
-        }
 
     def _build_prompt(self, user_prompt: str, math_model: str, style_hints: list, song_telemetry: dict = None) -> str:
         prompt_parts = []
@@ -708,7 +709,9 @@ function setup() {
 }
 
 function draw() {
-  if (window.__audioData) {
+  if (window.SAVAP_AUDIO) {
+    audioEnergy = window.SAVAP_AUDIO;
+  } else if (window.__audioData) {
     audioEnergy = window.__audioData;
   }
   

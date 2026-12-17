@@ -9,8 +9,13 @@ Pixel Art Engine (像素復古點陣工坊)
 import random
 from typing import Dict, List, Any, Optional, Callable
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QGroupBox, QCheckBox
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QComboBox,
+    QPushButton,
+    QGroupBox,
 )
 from visual_studio_core.engines.base_engine import BaseVisualEngine, EngineMetadata
 
