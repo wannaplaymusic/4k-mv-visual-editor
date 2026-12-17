@@ -37,6 +37,53 @@ class EvolutionCandidate:
     viability_ok: bool
     viability_notes: List[str] = field(default_factory=list)
     dna_summary: Dict[str, Any] = field(default_factory=dict)
+    inherited_assets: Dict[str, Any] = field(default_factory=dict)
+
+
+def _strip_previous_l1_wrapper(code: str) -> str:
+    """剝離前一代 L1 標頭與結尾，確保 Gen 1 -> Gen 2 連續進化絕不重複宣告 let __evoSpeed。"""
+    cleaned = re.sub(
+        r"// === SAVAP EVOLUTION L1 \[.*?=== END SAVAP EVOLUTION L1 HEADER ===\s*",
+        "",
+        code or "",
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"\s*// === SAVAP L1 POST-FILTER HOOK ===.*?\}\)\(\);\s*$",
+        "",
+        cleaned,
+        flags=re.DOTALL,
+    )
+    return cleaned.strip()
+
+
+def _safe_replace_mouse_reads(code: str) -> str:
+    """安全替換獨立讀取的 mouseX/mouseY/pmouseX/pmouseY/mouseIsPressed（跳過註解、宣告、屬性存取 .mouseX 與物件鍵 mouseX:）。"""
+    replacements = [
+        (r"(?<!\.)(?<![A-Za-z0-9_$])pmouseX(?!\s*[:=(])", "(__savapVirtualMouseX() * 0.98)"),
+        (r"(?<!\.)(?<![A-Za-z0-9_$])pmouseY(?!\s*[:=(])", "(__savapVirtualMouseY() * 0.98)"),
+        (r"(?<!\.)(?<![A-Za-z0-9_$])mouseX(?!\s*[:=(])", "__savapVirtualMouseX()"),
+        (r"(?<!\.)(?<![A-Za-z0-9_$])mouseY(?!\s*[:=(])", "__savapVirtualMouseY()"),
+        (r"(?<!\.)(?<![A-Za-z0-9_$])mouseIsPressed(?!\s*[:=(])", "(__savapGetAudio().beat > 0.55)"),
+    ]
+    out_lines = []
+    for line in (code or "").splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+            out_lines.append(line)
+            continue
+        if re.match(r"^(let|const|var|function)\s+.*\b(mouseX|mouseY|pmouseX|pmouseY|mouseIsPressed)\b", stripped):
+            out_lines.append(line)
+            continue
+        # 若該行對 mouseX/mouseY 進行左值賦值（= 而非 == / ===），跳過避免 Invalid left-hand side
+        if re.search(r"\b(mouseX|mouseY|pmouseX|pmouseY|mouseIsPressed)\s*=(?!=)", line):
+            out_lines.append(line)
+            continue
+        updated = line
+        for pat, rep in replacements:
+            updated = re.sub(pat, rep, updated)
+        out_lines.append(updated)
+    return "\n".join(out_lines)
 
 
 L1_PRESET_VARIANTS = [
@@ -131,8 +178,9 @@ def validate_js_viability(code: str) -> Tuple[bool, List[str]]:
             try:
                 proc = subprocess.run([node_bin, "--check", tmp_path], capture_output=True, text=True, timeout=5)
                 if proc.returncode != 0:
-                    err = (proc.stderr or "").strip().splitlines()
-                    notes.append("JS 語法錯誤: " + (err[-1] if err else "SyntaxError"))
+                    err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+                    syn_line = next((ln for ln in err_lines if "SyntaxError" in ln or "Error:" in ln), err_lines[0] if err_lines else "SyntaxError")
+                    notes.append("JS 語法錯誤: " + syn_line)
                     return False, notes
             finally:
                 try:
@@ -207,37 +255,47 @@ function __savapVirtualMouseY() {{
 // === END SAVAP EVOLUTION L1 HEADER ===
 
 """
-        mutated = parent_code or ""
-        # 僅替換讀取位置的 mouseX / mouseY / mouseIsPressed（保留宣告或註解安全）
-        mutated = re.sub(r"\bmouseX\b", "__savapVirtualMouseX()", mutated)
-        mutated = re.sub(r"\bmouseY\b", "__savapVirtualMouseY()", mutated)
-        mutated = re.sub(r"\bpmouseX\b", "(__savapVirtualMouseX() * 0.98)", mutated)
-        mutated = re.sub(r"\bpmouseY\b", "(__savapVirtualMouseY() * 0.98)", mutated)
-        mutated = re.sub(r"\bmouseIsPressed\b", "(__savapGetAudio().beat > 0.55)", mutated)
+        mutated = _safe_replace_mouse_reads(_strip_previous_l1_wrapper(parent_code or ""))
 
-        # 在畫布濾鏡層套用克制的色相偏移與彩度保護（不侵入原模組 draw 內部結構）
+        # 同步支援 Canvas2D 像素層 ctx.filter（讓離線 canvas.toDataURL 4K 算繪也 100% 生效）與即時預覽防重入清理
         footer = """
 
 // === SAVAP L1 POST-FILTER HOOK ===
 (function() {
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    if (window.__savapEvoFilterRafId) {
+      try { cancelAnimationFrame(window.__savapEvoFilterRafId); } catch(e) {}
+    }
     const _applyEvoFilter = () => {
-      const c = document.querySelector('canvas');
+      const c = (window._p5Instance && window._p5Instance.canvas) || document.getElementById('defaultCanvas0') || document.querySelector('canvas');
       if (c) {
         const a = __savapGetAudio();
         const sat = Math.max(0.25, Math.min(1.15, __evoChromaCap + a.high * 0.18));
         const bri = Math.max(0.75, Math.min(1.20, 0.95 + a.bass * 0.12));
-        c.style.filter = `hue-rotate(${__evoHueShift.toFixed(1)}deg) saturate(${sat.toFixed(2)}) brightness(${bri.toFixed(2)})`;
+        const fStr = `hue-rotate(${__evoHueShift.toFixed(1)}deg) saturate(${sat.toFixed(2)}) brightness(${bri.toFixed(2)})`;
+        c.style.filter = fStr;
+        try {
+          const ctx2d = c.getContext && c.getContext('2d');
+          if (ctx2d && 'filter' in ctx2d) {
+            ctx2d.filter = fStr;
+          }
+        } catch(e) {}
       }
-      requestAnimationFrame(_applyEvoFilter);
+      window.__savapEvoFilterRafId = requestAnimationFrame(_applyEvoFilter);
     };
-    requestAnimationFrame(_applyEvoFilter);
+    window.__savapEvoFilterRafId = requestAnimationFrame(_applyEvoFilter);
   }
 })();
 """
         full_code = header + mutated + footer
         ok, notes = validate_js_viability(full_code)
         cand_id = f"{parent_id}_L1_{preset['tag']}_g{parent_gen + 1}"
+        inherited = {
+            "custom_html": meta.get("custom_html", ""),
+            "custom_css": meta.get("custom_css", ""),
+            "inline_assets": meta.get("inline_assets", {}),
+            "scaling_mode": meta.get("scaling_mode", "fit"),
+        }
         return EvolutionCandidate(
             candidate_id=cand_id,
             name=f"{meta.get('name', parent_id)} · {preset['label']}",
@@ -250,6 +308,7 @@ function __savapVirtualMouseY() {{
             viability_ok=ok,
             viability_notes=notes,
             dna_summary=extract_module_genome(full_code, meta),
+            inherited_assets=inherited,
         )
 
     def evolve_l2_targeted_mutation(
@@ -279,22 +338,30 @@ function __savapVirtualMouseY() {{
                 )
                 try:
                     new_code = gen.refine_code(parent_code[:12000], instruction)
-                    ok, notes = validate_js_viability(new_code)
-                    if ok:
-                        slug = hashlib.sha1(mutation_directive.encode("utf-8")).hexdigest()[:6]
-                        return EvolutionCandidate(
-                            candidate_id=f"{parent_id}_L2_{slug}_g{parent_gen + 1}",
-                            name=f"{meta.get('name', parent_id)} · L2 突變",
-                            code=new_code,
-                            level="L2",
-                            mutation_type=f"L2:{mutation_directive[:32]}",
-                            parent_ids=[parent_id],
-                            parent_licenses=[str(meta.get("license") or "unknown")],
-                            generation=parent_gen + 1,
-                            viability_ok=True,
-                            viability_notes=notes,
-                            dna_summary=extract_module_genome(new_code, meta),
-                        )
+                    # 防止 refine_code 異常靜默回傳未修改複製體而偽報 L2 成功
+                    if new_code and new_code.strip() != parent_code[:12000].strip():
+                        ok, notes = validate_js_viability(new_code)
+                        if ok:
+                            slug = hashlib.sha1(mutation_directive.encode("utf-8")).hexdigest()[:6]
+                            return EvolutionCandidate(
+                                candidate_id=f"{parent_id}_L2_{slug}_g{parent_gen + 1}",
+                                name=f"{meta.get('name', parent_id)} · L2 突變",
+                                code=new_code,
+                                level="L2",
+                                mutation_type=f"L2:{mutation_directive[:32]}",
+                                parent_ids=[parent_id],
+                                parent_licenses=[str(meta.get("license") or "unknown")],
+                                generation=parent_gen + 1,
+                                viability_ok=True,
+                                viability_notes=notes,
+                                dna_summary=extract_module_genome(new_code, meta),
+                                inherited_assets={
+                                    "custom_html": meta.get("custom_html", ""),
+                                    "custom_css": meta.get("custom_css", ""),
+                                    "inline_assets": meta.get("inline_assets", {}),
+                                    "scaling_mode": meta.get("scaling_mode", "fit"),
+                                },
+                            )
                 except Exception as e:
                     logger.warning("L2 LLM mutation failed, falling back to L1: %s", e)
 

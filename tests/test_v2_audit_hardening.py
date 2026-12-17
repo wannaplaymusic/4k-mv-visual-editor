@@ -192,6 +192,52 @@ function draw() {
         bad_ok, _ = validate_js_viability("function draw() { let a = ;;; }")
         self.assertFalse(bad_ok)
 
+    def test_12_v31_l1_gen2_idempotent_and_safe_mouse_props(self):
+        from core.module_evolution_engine import ModuleEvolutionEngine
+
+        tricky_parent = """
+function setup() { createCanvas(windowWidth, windowHeight); }
+function draw() {
+  const cfg = { mouseX: 10, mouseY: 20 };
+  const obj = { mouseX: 5 };
+  let x = obj.mouseX + mouseX;
+  circle(x, mouseY, 40);
+}
+"""
+        engine = ModuleEvolutionEngine()
+        g1 = engine.evolve_l1_audio_and_params(tricky_parent, "tricky_01", {"name": "Tricky"}, variant_index=0)
+        self.assertTrue(g1.viability_ok, f"Gen 1 failed: {g1.viability_notes}")
+        self.assertIn("obj.mouseX", g1.code)
+        self.assertIn("{ mouseX: 10", g1.code)
+        self.assertIn("ctx2d.filter", g1.code)
+
+        # Gen 1 -> Gen 2 must NOT fail with duplicate let __evoSpeed!
+        g2 = engine.evolve_l1_audio_and_params(g1.code, g1.candidate_id, {"name": g1.name, "lineage": {"generation": 1}}, variant_index=1)
+        self.assertTrue(g2.viability_ok, f"Gen 2 re-evolution failed: {g2.viability_notes}")
+        self.assertEqual(g2.generation, 2)
+
+    def test_13_v31_sandbox_blocks_raw_custom_visuals_json_and_dir_listing(self):
+        from core.sandbox_server import ensure_sandbox_server
+
+        base_url = ensure_sandbox_server(str(WORKSPACE_DIR))
+        root_url = base_url.rsplit("/", 1)[0]
+        for blocked in ("/custom_visuals/", "/custom_visuals/003.json"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(root_url + blocked, timeout=3)
+            self.assertEqual(ctx.exception.code, 403, f"Expected 403 for {blocked}")
+
+        # HEAD /sandbox.html must return 200
+        req = urllib.request.Request(base_url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            self.assertEqual(resp.status, 200)
+
+    def test_14_v31_standalone_youtube_launcher_imports_cleanly(self):
+        yt_dir = str(WORKSPACE_DIR / "standalone_tools" / "youtube_distribution")
+        if yt_dir not in sys.path:
+            sys.path.insert(0, yt_dir)
+        import launch_youtube_distribution
+        self.assertTrue(callable(launch_youtube_distribution.main))
+
 
 if __name__ == "__main__":
     unittest.main()

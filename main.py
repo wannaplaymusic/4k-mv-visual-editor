@@ -613,12 +613,8 @@ workspace_dir = os.path.dirname(os.path.abspath(__file__))
 if workspace_dir not in sys.path:
     sys.path.insert(0, workspace_dir)
 
-from code_injector import CodeEditor, CustomWebEnginePage
+from code_injector import CodeEditor, CustomWebEnginePage, get_local_base_url
 from audio_analyzer import AudioBeatDetector
-
-def get_local_base_url():
-    workspace_dir = os.path.dirname(os.path.abspath(__file__))
-    return QUrl.fromLocalFile(os.path.join(workspace_dir, "dummy.html"))
 
 MOCK_NATIVE_AUDIO_JS = """
 // Native Web Audio API Mocking
@@ -5586,7 +5582,7 @@ class JSPreloadThread(QThread):
         local_paths = {}
         for url, filename in self.libraries.items():
             local_path = os.path.join(self.cache_dir, filename)
-            local_paths[url] = f"file://{urllib.request.pathname2url(local_path)}"
+            local_paths[url] = f"js_cache/{filename}"
             if not os.path.exists(local_path) or os.path.getsize(local_path) < 1024:
                 self.log_signal.emit(f"正在下載本地快取 JS 庫: {filename}...", False)
                 try:
@@ -7171,6 +7167,10 @@ class StandaloneInjectorApp(QMainWindow):
         self.evolution_lab = ModuleEvolutionLabTab(main_window=self, parent=self)
         self.left_tabs.insertTab(2, self.evolution_lab, "🧬 智能模組進化實驗室")
         self.evolution_lab.moduleEvolvedAndSaved.connect(lambda _mid: self.custom_visuals_tab.reload_library())
+        def _send_to_evolution_lab(mid: str):
+            self.evolution_lab.select_parent_module(mid)
+            self.left_tabs.setCurrentWidget(self.evolution_lab)
+        self.custom_visuals_tab.evolveModuleRequested.connect(_send_to_evolution_lab)
         self.ai_incubator = AIIncubatorTab(self)
         self.left_tabs.insertTab(3, self.ai_incubator, "🚀 AI 孵化器")
         self.init_renderer_tab()
@@ -7990,15 +7990,6 @@ class StandaloneInjectorApp(QMainWindow):
         self.native_4k_cb.setStyleSheet("color: #f4f4f5; font-size: 11px; font-weight: bold;")
         self.native_4k_cb.setToolTip("啟用後將關閉內部的 1080p 渲染與後製降採樣限制，使用原生 4K (3840x2160) 進行渲染與 VJ 特效處理，畫面將極度銳利與清晰，但對 GPU 和記憶體效能要求極高。")
         config_box.addWidget(self.native_4k_cb)
-
-        self.pure_fx_zero_module_cb = QCheckBox("🌊 純特效零模組自激 (Zero Visual Modules)", export_panel)
-        self.pure_fx_zero_module_cb.setChecked(False)
-        self.pure_fx_zero_module_cb.setStyleSheet("color: #4fd1c5; font-size: 11px; font-weight: bold;")
-        self.pure_fx_zero_module_cb.setToolTip(
-            "啟用後將 100% 停用所有外部視覺模組 (p5.js / WebGL)，改由「純特效 5000+ 曲目無限基因組 × 三大導演系統」\n"
-            "直接從虛無光場自激生成整首單曲或整個批次資料夾的所有 4K MV！"
-        )
-        config_box.addWidget(self.pure_fx_zero_module_cb)
         config_box.addStretch()
 
         export_panel_layout.addLayout(config_box)
@@ -9055,7 +9046,7 @@ class StandaloneInjectorApp(QMainWindow):
             self.preview_preset(widget.module_name)
 
 
-    def get_html_content(self, code, custom_css="", custom_html="", inline_assets=None, for_thumbnail=False, sketch_id=None, scaling_mode="auto", for_rendering=False, is_ambient=None, ambient_palette=None):
+    def get_html_content(self, code, custom_css="", custom_html="", inline_assets=None, for_thumbnail=False, sketch_id=None, scaling_mode="auto", for_rendering=False, is_ambient=None, ambient_palette=None, target_w=1280, target_h=720):
         import json
         if is_ambient is None:
             genre_str = str(getattr(self, "current_genre", "") or "").lower()
@@ -10876,18 +10867,19 @@ class StandaloneInjectorApp(QMainWindow):
                 if (typeof p5 !== 'undefined' && !p5.lifecycles) {{
                   p5.lifecycles = {{ presetup: function(){{}}, postsetup: function(){{}}, predraw: function(){{}}, postdraw: function(){{}}, remove: function(){{}} }};
                 }}
-                {OVERRIDE_16_9_JS}
+                {OVERRIDE_16_9_JS.replace("1280", str(int(target_w))).replace("720", str(int(target_h))) if (int(target_w) != 1280 or int(target_h) != 720) else OVERRIDE_16_9_JS}
                 {P5_V2_COMPAT_SHIM}
-                {ambient_init_js}
               </script>
               <script src="custom_visuals/libs/p5.sound.min.js"></script>
               <script src="custom_visuals/libs/p5.func.min.js"></script>
               <script src="custom_visuals/libs/p5.flex.min.js"></script>
               <script src="custom_visuals/libs/rampensau.js"></script>
               <script src="custom_visuals/libs/chroma.min.js"></script>
+              <script src="ambient_color_guard.js"></script>
               <script>
                 window.customScalingMode = "{scaling_mode}";
                 {MOCK_P5_JS}
+                {ambient_init_js}
                 {asset_override_js}
                 {noloop_js}
               </script>
@@ -11133,8 +11125,7 @@ class StandaloneInjectorApp(QMainWindow):
                     print("Failed to record missing library:", log_err)
                 return url
                 
-        import urllib.request
-        return f"file://{urllib.request.pathname2url(local_path)}"
+        return f"js_cache/{filename}"
 
     def cache_and_localize_scripts(self, html_str):
         import re
@@ -14499,7 +14490,7 @@ function draw() {
         # Cap internal rendering resolution to 1080p to prevent GPU driver/VRAM crashes
         # and hardware thermal reboots on high-res output (e.g. 4K).
         render_w, render_h = w, h
-        if (w > 1920 or h > 1080) and not self.native_4k_cb.isChecked():
+        if (w * h > 1920 * 1080) and not self.native_4k_cb.isChecked():
             aspect_ratio = w / h
             if aspect_ratio >= 1.0:
                 render_w = 1920
@@ -15121,7 +15112,8 @@ function draw() {
             return self.get_html_content(
                 code, custom_css, custom_html, inline_assets,
                 scaling_mode=scaling_mode, for_rendering=True,
-                is_ambient=is_ambient_mode, ambient_palette=ambient_palette
+                is_ambient=is_ambient_mode, ambient_palette=ambient_palette,
+                target_w=render_w, target_h=render_h,
             )
 
         def run_js_safely(view, js_code, is_first_frame=False):
@@ -17355,7 +17347,7 @@ function draw() {
             from scripts.audit_and_deduplicate_visual_modules import run_audit_and_deduplicate
             run_audit_and_deduplicate(dry_run=False)
             self.cached_presets = None
-            self.load_visual_presets()
+            self.refresh_presets_list()
             QMessageBox.information(
                 self,
                 "去重完成",

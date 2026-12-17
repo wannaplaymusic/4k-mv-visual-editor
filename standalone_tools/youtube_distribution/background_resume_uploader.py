@@ -21,13 +21,13 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Dict, Any, List
 
-# Ensure project root is in sys.path
-WORKSPACE_DIR = Path(__file__).resolve().parent.parent
-if str(WORKSPACE_DIR) not in sys.path:
-    sys.path.insert(0, str(WORKSPACE_DIR))
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+WORKSPACE_DIR = _HERE.parent.parent
 
 from youtube_uploader_engine import YouTubeUploaderEngine
-from social_uploader_engine import SocialMatrixManager
+from youtube_uploader_tab import SocialMatrixManager
 
 # Setup dedicated background logger
 LOG_DIR = WORKSPACE_DIR / "logs"

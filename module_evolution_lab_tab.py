@@ -235,7 +235,13 @@ class ModuleEvolutionLabTab(QWidget):
         )
         tier = self.tier_combo.currentText()
         search = self.search_input.text()
-        rows, _ = self.vault_db.query_modules(tier=tier, search=search, limit=200, offset=0)
+        rows, _ = self.vault_db.query_modules(tier=tier, search=search, limit=250, offset=0)
+        # 若預設 Tier-S 為空（尚未星標/精選），自動降階顯示 Tier-A 避免空白選單
+        if not rows and tier == "S" and not search.strip() and stats["tier_A"] > 0:
+            self.tier_combo.blockSignals(True)
+            self.tier_combo.setCurrentText("A")
+            self.tier_combo.blockSignals(False)
+            rows, _ = self.vault_db.query_modules(tier="A", search="", limit=250, offset=0)
         self._parent_rows = rows
 
         self.combo_parent_a.clear()
@@ -316,16 +322,44 @@ class ModuleEvolutionLabTab(QWidget):
         self.btn_evolve.setText("🧬 演化 4 格候選子代")
         self._log(f"❌ 演化失敗：{err}")
 
+    def select_parent_module(self, module_id: str):
+        """接收從資產庫送來的模組 ID，直接鎖定為親本 A。"""
+        if not module_id:
+            return
+        self.tier_combo.blockSignals(True)
+        self.tier_combo.setCurrentText("ALL")
+        self.tier_combo.blockSignals(False)
+        self.search_input.blockSignals(True)
+        self.search_input.setText(module_id)
+        self.search_input.blockSignals(False)
+        self.refresh_parent_pool()
+        for i in range(self.combo_parent_a.count()):
+            if self.combo_parent_a.itemData(i) == module_id:
+                self.combo_parent_a.setCurrentIndex(i)
+                break
+        self._log(f"📥 已從基因模組庫載入親本 A：{module_id}")
+
     def _preview_candidate(self, idx: int):
         if idx >= len(self.current_candidates):
             return
         cand = self.current_candidates[idx]
         self.previewCodeRequested.emit(cand.name, cand.code)
-        if self.main_window and hasattr(self.main_window, "code_editor"):
+        if self.main_window and hasattr(self.main_window, "editor"):
             try:
-                self.main_window.code_editor.setPlainText(cand.code)
-                if hasattr(self.main_window, "run_live_preview"):
-                    self.main_window.run_live_preview()
+                # 繼承親本 custom_html / custom_css / inline_assets / scaling_mode，避免殘留舊模組依賴
+                assets = cand.inherited_assets or {}
+                if hasattr(self.main_window, "current_custom_html"):
+                    self.main_window.current_custom_html = assets.get("custom_html", "")
+                if hasattr(self.main_window, "current_custom_css"):
+                    self.main_window.current_custom_css = assets.get("custom_css", "")
+                if hasattr(self.main_window, "current_inline_assets"):
+                    self.main_window.current_inline_assets = assets.get("inline_assets", {})
+                if hasattr(self.main_window, "name_input"):
+                    self.main_window.name_input.setText(cand.candidate_id)
+                self.main_window.editor.setPlainText(cand.code)
+                if hasattr(self.main_window, "compile_and_run_sandbox"):
+                    self.main_window.compile_and_run_sandbox()
+                    self._log(f"▶ 已將候選 #{idx + 1} ({cand.candidate_id}) 送入右側 16:9 隔離沙盒即時預覽。")
             except Exception as e:
                 self._log(f"⚠️ 沙盒預覽失敗：{e}")
 
@@ -343,6 +377,7 @@ class ModuleEvolutionLabTab(QWidget):
             generation=cand.generation,
             parent_licenses=cand.parent_licenses,
             tier="S",
+            inherited_assets=cand.inherited_assets,
         )
         self._log(f"💎 已收編進化子代至 Tier-S 藝廊庫：{os.path.basename(out_path)}")
         self.moduleEvolvedAndSaved.emit(cand.candidate_id)

@@ -15,6 +15,7 @@ for p in (str(HERE), str(ROOT)):
 from PyQt6.QtWidgets import QApplication, QMainWindow, QTabWidget
 from youtube_uploader_tab import YouTubeUploaderTab
 from youtube_video_optimizer_tab import YouTubeVideoOptimizerTab
+from shorts_exporter_tab import ShortsExporterTab
 
 
 def main():
@@ -25,6 +26,7 @@ def main():
     tabs = QTabWidget(win)
     tabs.addTab(YouTubeUploaderTab(win), "📤 YouTube 發布與排程")
     tabs.addTab(YouTubeVideoOptimizerTab(win), "🎯 影片縮圖與隱私批次維護")
+    tabs.addTab(ShortsExporterTab(win), "📱 Shorts 批次匯出")
     win.setCentralWidget(tabs)
     win.show()
     sys.exit(app.exec())

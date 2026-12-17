@@ -21,12 +21,13 @@ from typing import Optional
 
 logger = logging.getLogger("SAVAP.SandboxServer")
 
-ALLOWED_ROOT_PREFIXES = (
-    "custom_visuals",
-    "js_cache",
-    "shaders",
-    "font",
-    "visual_studio_web",
+ALLOWED_EXACT_OR_PREFIXES = (
+    "custom_visuals/libs/",
+    "custom_visuals/assets/",
+    "js_cache/",
+    "shaders/",
+    "font/",
+    "visual_studio_web/",
     "ambient_color_guard.js",
 )
 
@@ -36,14 +37,19 @@ FORBIDDEN_FRAGMENTS = (
     ".env",
     "youtube_credentials",
     "client_secrets",
-    "token_",
     "ai_engine_config",
     "social_browser_profile",
+    ".batch_manifest",
+    "module_usage_history",
 )
 
 
 class _IsolatedSandboxHandler(http.server.SimpleHTTPRequestHandler):
-    """僅允許白名單資產目錄的靜態 HTTP 處理器"""
+    """僅允許白名單靜態資產目錄（禁止目錄列表與原始 JSON 讀取）的 HTTP 處理器"""
+
+    def list_directory(self, path):
+        self.send_error(403, "Forbidden: directory listing disabled")
+        return None
 
     def translate_path(self, path: str) -> str:
         parsed = urllib.parse.urlsplit(path).path
@@ -60,8 +66,9 @@ class _IsolatedSandboxHandler(http.server.SimpleHTTPRequestHandler):
         norm = posixpath.normpath(decoded).lstrip("/")
         if norm in ("", ".", "index.html", "sandbox.html", "dummy.html"):
             return True
-        top_segment = norm.split("/", 1)[0]
-        return top_segment in ALLOWED_ROOT_PREFIXES
+        if norm == "ambient_color_guard.js":
+            return True
+        return any(norm.startswith(prefix) for prefix in ALLOWED_EXACT_OR_PREFIXES if prefix.endswith("/"))
 
     def do_GET(self):
         if not self._is_path_allowed(self.path):
@@ -82,6 +89,13 @@ class _IsolatedSandboxHandler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self):
         if not self._is_path_allowed(self.path):
             self.send_error(403, "Forbidden: path outside sandbox asset allowlist")
+            return
+        parsed = urllib.parse.urlsplit(self.path).path.lstrip("/")
+        if parsed in ("", "index.html", "sandbox.html", "dummy.html"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
         super().do_HEAD()
 

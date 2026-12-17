@@ -156,18 +156,23 @@ class ModuleVaultDB:
                         break
 
                 exp_entry = expressive_map.get(mod_id) or expressive_map.get(entry.name) or {}
-                exp_score = float(exp_entry.get("aesthetic_score", exp_entry.get("score", 0.0)) or 0.0)
+                exp_score = float(
+                    exp_entry.get("confidence_score")
+                    or exp_entry.get("aesthetic_score")
+                    or exp_entry.get("score")
+                    or 0.0
+                )
                 if exp_score <= 0.0 and exp_entry:
-                    # 根據語意標籤完整度估算基礎可用分
                     exp_score = 0.65
 
-                # 初始分級：已隔離 -> Archive；有進化/星標/高表現+WebGL+音訊 -> S/A；其餘 -> B
+                is_starred = bool(data.get("is_starred") or data.get("starred"))
+                # 初始分級：已隔離 -> Archive；星標 / 進化子代 / 高信心 WebGL 或音畫模組 -> S；其餘已驗證 -> A/B
                 explicit_tier = data.get("tier")
                 if mod_id in quarantine_set or traits["code_lines"] < 5:
                     tier = "Archive"
                 elif explicit_tier in ("S", "A", "B", "Archive"):
                     tier = explicit_tier
-                elif generation >= 1 or (exp_score >= 0.8 and traits["has_webgl"]):
+                elif is_starred or generation >= 1 or (exp_score >= 0.72 and traits["has_webgl"]) or (exp_score >= 0.78 and traits["has_audio_binding"]):
                     tier = "S"
                 elif exp_score >= 0.5 or traits["has_audio_binding"] or traits["has_webgl"]:
                     tier = "A"
@@ -198,7 +203,7 @@ class ModuleVaultDB:
                     mutation_type,
                     json.dumps(lineage, ensure_ascii=False),
                     exp_score,
-                    1 if data.get("starred") else 0,
+                    1 if is_starred else 0,
                     mtime,
                     now,
                 ))
@@ -302,8 +307,9 @@ class ModuleVaultDB:
         tags: Optional[List[str]] = None,
         ssim_vs_parent: Optional[float] = None,
         tier: str = "S",
+        inherited_assets: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """將進化後的新子代模組落盤為標準 JSON（含完整血統 Lineage）並同步註冊進 SQLite。"""
+        """將進化後的新子代模組落盤為標準 JSON（含完整血統 Lineage 與親本依賴繼承）並同步註冊進 SQLite。"""
         safe_id = re.sub(r"[^A-Za-z0-9_\-]", "_", module_id)[:64] or f"evolved_{int(time.time())}"
         out_path = Path(custom_visuals_dir) / f"{safe_id}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,17 +324,23 @@ class ModuleVaultDB:
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
 
+        extra = inherited_assets or {}
         payload = {
             "name": name,
             "code": code,
             "frequency": "all",
             "storyboard_weight": 1.0,
             "post_fx_intensity": 0.45,
+            "custom_html": extra.get("custom_html", ""),
+            "custom_css": extra.get("custom_css", ""),
+            "inline_assets": extra.get("inline_assets", {}),
+            "scaling_mode": extra.get("scaling_mode", "fit"),
             "author": "SAVAP Evolution Engine",
             "license": "Derivative / Check Parent Lineage",
             "tags": list(tags or ["evolved", mutation_type, f"gen{generation}"]),
             "tier": tier,
             "starred": tier == "S",
+            "is_starred": tier == "S",
             "lineage": lineage,
         }
         with open(out_path, "w", encoding="utf-8") as f:

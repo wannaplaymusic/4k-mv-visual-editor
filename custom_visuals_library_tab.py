@@ -234,6 +234,7 @@ class CustomVisualsLibraryTab(QWidget):
     """
     moduleSelected = pyqtSignal(str)
     editModuleRequested = pyqtSignal(str)
+    evolveModuleRequested = pyqtSignal(str)
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -622,6 +623,24 @@ class CustomVisualsLibraryTab(QWidget):
         self.btn_insp_edit.clicked.connect(self._edit_current_inspector)
         insp_layout.addWidget(self.btn_insp_edit)
 
+        self.btn_insp_evolve = QPushButton("🧬 送去智能進化實驗室", self.inspector_panel)
+        self.btn_insp_evolve.setStyleSheet("""
+            QPushButton {
+                background-color: #dc2626;
+                color: #ffffff;
+                font-weight: bold;
+                font-size: 11px;
+                padding: 7px;
+                border-radius: 6px;
+                border: none;
+            }
+            QPushButton:hover {
+                background-color: #ef4444;
+            }
+        """)
+        self.btn_insp_evolve.clicked.connect(self._evolve_current_inspector)
+        insp_layout.addWidget(self.btn_insp_evolve)
+
     # ── 資料載入與篩選 ──
     def reload_library(self):
         """重新載入 custom_visuals/ 模組庫"""
@@ -863,11 +882,14 @@ class CustomVisualsLibraryTab(QWidget):
         except Exception as e:
             logger.warning(f"Error updating inspector for {module_name}: {e}")
 
+    def _evolve_current_inspector(self):
+        if self.selected_module_name:
+            self.evolveModuleRequested.emit(self.selected_module_name)
+
     def _on_module_preview_clicked(self, module_name: str):
         self.update_inspector(module_name)
+        # 僅發射一次訊號（main.py 已接線至 preview_preset），避免同一點擊重複編譯沙盒兩次
         self.moduleSelected.emit(module_name)
-        if self.main_window and hasattr(self.main_window, "preview_preset"):
-            self.main_window.preview_preset(module_name)
 
     def _on_module_edit_clicked(self, module_name: str):
         self.update_inspector(module_name)

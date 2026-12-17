@@ -36,11 +36,36 @@ from youtube_uploader_engine import (
 )
 from youtube_logger import logger, quota_tracker
 from youtube_batch_scheduler import YouTubeBatchSchedulerWidget
-from social_uploader_engine import (
-    SocialUploaderEngine,
-    SocialMatrixManager,
-    PLAYWRIGHT_AVAILABLE
-)
+
+# Social browser automation (IG/TikTok Playwright) was retired in v2.0 for ToS & security compliance.
+PLAYWRIGHT_AVAILABLE = False
+
+
+class SocialMatrixManager:
+    """Lightweight read-only compatibility stub for legacy social_upload_matrix.json."""
+    def __init__(self, *args, **kwargs):
+        self._data = {}
+
+    def get_platform_status(self, filename: str, platform: str) -> str:
+        return self._data.get(filename, {}).get(platform, "pending")
+
+    def update_platform_status(self, filename: str, platform: str, status: str, extra=None):
+        self._data.setdefault(filename, {})[platform] = status
+
+
+class SocialUploaderEngine:
+    """Disabled stub — third-party browser automation retired for ToS compliance."""
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def upload_instagram_reel(self, *args, **kwargs):
+        return {"status": "failed", "error": "IG 自動化爬蟲已於 v2.0 依平台條款停用"}
+
+    def upload_tiktok_video(self, *args, **kwargs):
+        return {"status": "failed", "error": "TikTok 自動化爬蟲已於 v2.0 依平台條款停用"}
+
+    def human_cooldown(self, *args, **kwargs):
+        pass
 
 
 class VideoUploadWorker(QThread):
