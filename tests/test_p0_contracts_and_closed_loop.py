@@ -89,7 +89,6 @@ class TestP0ContractsAndClosedLoop(unittest.TestCase):
 
     def test_06_sentinel_rupture_token_and_post_processor_closed_loop(self):
         from art_director_sentinel import ArtDirectorSentinel
-        from post_processor import AutonomousPureFXEngine
 
         with tempfile.TemporaryDirectory() as tmpdir:
             sentinel = ArtDirectorSentinel(workspace_dir=tmpdir)

@@ -7619,23 +7619,17 @@ class StandaloneInjectorApp(QMainWindow):
         self.left_tabs.addTab(tab, "視覺模組收編與編輯")
 
     def launch_visual_studio_pro(self):
-        """以獨立進程啟動 VisualStudio Pro (4K 視覺神經創作工作站)"""
-        workspace_dir = os.path.dirname(os.path.abspath(__file__))
-        studio_script = os.path.join(workspace_dir, "visual_studio.py")
-        python_bin = sys.executable
-
-        # 傳入當前選中或正在編輯的模組名稱
-        current_name = self.name_input.text().strip() if hasattr(self, 'name_input') else ""
-        cmd = [python_bin, studio_script]
-        if current_name and os.path.exists(os.path.join(workspace_dir, "custom_visuals", f"{current_name}.json")):
-            cmd.extend(["--edit", current_name])
-
-        try:
-            import subprocess
-            subprocess.Popen(cmd, cwd=workspace_dir)
-            logger.info(f"Launched VisualStudio Pro via {cmd}")
-        except Exception as e:
-            QMessageBox.critical(self, "啟動失敗", f"無法啟動 VisualStudio Pro: {e}")
+        """v3.0：已整併獨立 VisualStudio Pro，直接切換至內建【🧬 智能模組進化實驗室】並定位當前模組。"""
+        if hasattr(self, "evolution_lab") and hasattr(self, "left_tabs"):
+            idx = self.left_tabs.indexOf(self.evolution_lab)
+            if idx >= 0:
+                self.left_tabs.setCurrentIndex(idx)
+            current_name = self.name_input.text().strip() if hasattr(self, "name_input") else ""
+            if current_name and hasattr(self.evolution_lab, "search_input"):
+                self.evolution_lab.search_input.setText(current_name)
+            self.log_to_console("🧬 已切換至內建【智能模組進化實驗室】(原 VisualStudio Pro 已整併至主工作台)。")
+        else:
+            QMessageBox.information(self, "提示", "智能模組進化實驗室尚未初始化。")
 
     def init_renderer_tab(self):
         tab = QWidget(self)
@@ -13824,26 +13818,11 @@ function draw() {
         - 為每一首曲目決定性合成專屬 32D 無限基因組 (PureFXSongGenome) 與三大導演合流劇本 (PureFXUnifiedDirectorBridge)
         - 由 AutonomousPureFXEngine 直接從虛無光場自激產出 RGB24 影格並串流至 FFmpeg VideoToolbox 硬體編碼器
         """
-        import bisect as _bisect_mod
-        import subprocess
-        import threading
-        import queue as _queue_mod
-        import time as _time_mod
-        import math
-        import gc
-        import platform
-        import importlib
-        import pure_fx_genome as _pfx_genome_mod
-        import pure_fx_volumetric_3d as _pfx_vol3d_mod
-        import post_processor as _pfx_pp_mod
-        try:
-            importlib.reload(_pfx_genome_mod)
-            importlib.reload(_pfx_vol3d_mod)
-            importlib.reload(_pfx_pp_mod)
-        except Exception as _reload_err:
-            logger.debug(f"Pure-FX hot reload skipped: {_reload_err}")
-        from post_processor import AutonomousPureFXEngine
-        from pure_fx_genome import PureFXGenomeComposer
+        self.log_to_console(
+            "⚠️ [v3.0 提示] 舊版純特效 CPU 3D 點雲引擎已退役，請使用【基因模組庫 / 智能模組進化實驗室】+【4K 影片離線渲染器】執行算繪。",
+            is_err=True,
+        )
+        return False
 
         cfg = dict(pure_fx_cfg or getattr(self, "_pure_fx_active_config", {}) or {})
         genre_sel = self.genre_select.currentText() if hasattr(self, "genre_select") else "Auto (自動偵測)"
