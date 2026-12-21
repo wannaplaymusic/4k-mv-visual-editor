@@ -68,6 +68,14 @@ class ShaderRackBridge:
             "default_intensity": 0.90,
             "category": "fluid",
             "desc": "雙邊保邊深度平滑與法線重建，粒子融合成高反射水銀金屬流體"
+        },
+        {
+            "id": "edition_bpp_darkroom",
+            "name": "瑞士暗房 B++ (Edition B++ Darkroom)",
+            "file": "postprocess.frag",
+            "default_intensity": 1.00,
+            "category": "darkroom",
+            "desc": "Obsidian Void #050507 黑階壓實、Leica 低飽和暗房微反差與冷磷光防溢光上限"
         }
     ]
 

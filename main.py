@@ -8391,7 +8391,8 @@ class StandaloneInjectorApp(QMainWindow):
             "🧘 極簡禪意風 (Ambient Caustics)",
             "📼 復古 VHS 膠片 (Retro Film)",
             "🔊 低頻脈衝震盪 (Bass Pulse)",
-            "🚫 純淨模式 (關閉全域特效)"
+            "🚫 純淨模式 (關閉全域特效)",
+            "🖤 Edition B++ 瑞士暗房 (Swiss Darkroom)"
         ])
         self.fx_preset_combo.setStyleSheet("""
             QComboBox {
@@ -8425,6 +8426,35 @@ class StandaloneInjectorApp(QMainWindow):
         preset_row.addWidget(self.btn_open_fx_matrix)
 
         fx_rack_layout.addLayout(preset_row)
+
+        # Row 3: Edition B++ 瑞士暗房非破壞性三層管線開關 (HUD 疊層 + 自動封面)
+        bpp_row = QHBoxLayout()
+        self.cb_edition_bpp_hud = QCheckBox("Edition B++ 8px HUD 疊層", fx_rack_frame)
+        self.cb_edition_bpp_hud.setChecked(False)
+        self.cb_edition_bpp_hud.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        bpp_row.addWidget(self.cb_edition_bpp_hud)
+
+        self.combo_edition_bpp_hud_mode = QComboBox(fx_rack_frame)
+        self.combo_edition_bpp_hud_mode.setView(QListView())
+        self.combo_edition_bpp_hud_mode.addItems([
+            "全幅四段式 HUD (預設)",
+            "雙欄廣播座艙 (1216+96+2472)"
+        ])
+        self.combo_edition_bpp_hud_mode.setStyleSheet("""
+            QComboBox {
+                background-color: #18181b; color: #f4f4f5; border: 1px solid #3f3f46;
+                border-radius: 0px; padding: 3px 8px; font-size: 11px;
+            }
+        """)
+        bpp_row.addWidget(self.combo_edition_bpp_hud_mode)
+
+        self.cb_edition_bpp_auto_cover = QCheckBox("自動輸出 Edition B++ 封面", fx_rack_frame)
+        self.cb_edition_bpp_auto_cover.setChecked(False)
+        self.cb_edition_bpp_auto_cover.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        bpp_row.addWidget(self.cb_edition_bpp_auto_cover)
+        bpp_row.addStretch()
+        fx_rack_layout.addLayout(bpp_row)
+
         layout.addWidget(fx_rack_frame)
 
         # ── 渲染進度與狀態儀表條 (Render Progress & Engine Status Capsule) ──
@@ -8637,6 +8667,16 @@ class StandaloneInjectorApp(QMainWindow):
             self.fx_matrix_dialog.deselect_all()
             safe_cb = getattr(self, "fx_cb_photosensitive_safe", None)
             if safe_cb: safe_cb.setChecked(True)
+        elif index == 6:
+            # Edition B++ 瑞士暗房 (關閉衝突高彩/故障特效，啟用 8px HUD 與自動封面)
+            self.fx_matrix_dialog.deselect_all()
+            for cb_name in ("fx_cb_lens_defocus", "fx_cb_vignette_pulse", "fx_cb_photosensitive_safe"):
+                cb = getattr(self, cb_name, None)
+                if cb: cb.setChecked(True)
+            if hasattr(self, "cb_edition_bpp_hud"):
+                self.cb_edition_bpp_hud.setChecked(True)
+            if hasattr(self, "cb_edition_bpp_auto_cover"):
+                self.cb_edition_bpp_auto_cover.setChecked(True)
             
         en_cnt, tot_cnt = self.fx_matrix_dialog.get_enabled_count()
         if hasattr(self, "btn_open_fx_matrix"):
@@ -10870,6 +10910,7 @@ class StandaloneInjectorApp(QMainWindow):
                 {OVERRIDE_16_9_JS.replace("1280", str(int(target_w))).replace("720", str(int(target_h))) if (int(target_w) != 1280 or int(target_h) != 720) else OVERRIDE_16_9_JS}
                 {P5_V2_COMPAT_SHIM}
               </script>
+              <script src="ambient_color_guard.js"></script>
               <script src="custom_visuals/libs/p5.sound.min.js"></script>
               <script src="custom_visuals/libs/p5.func.min.js"></script>
               <script src="custom_visuals/libs/p5.flex.min.js"></script>
@@ -13517,6 +13558,10 @@ function draw() {
                 'ballistic_laser_shrapnel': getattr(self, 'fx_cb_ballistic_laser_shrapnel', None) and self.fx_cb_ballistic_laser_shrapnel.isChecked(),
                 'marangoni_tears_flow': getattr(self, 'fx_cb_marangoni_tears_flow', None) and self.fx_cb_marangoni_tears_flow.isChecked(),
                 'chladni_sand_aggregation': getattr(self, 'fx_cb_chladni_sand_aggregation', None) and self.fx_cb_chladni_sand_aggregation.isChecked(),
+                'edition_bpp_darkroom': bool(hasattr(self, 'fx_preset_combo') and self.fx_preset_combo.currentIndex() == 6),
+                'edition_bpp_hud': bool(getattr(self, 'cb_edition_bpp_hud', None) and self.cb_edition_bpp_hud.isChecked()),
+                'edition_bpp_hud_mode': 'cockpit_split' if (getattr(self, 'combo_edition_bpp_hud_mode', None) and self.combo_edition_bpp_hud_mode.currentIndex() == 1) else 'fullbleed_timeline',
+                'edition_bpp_auto_cover': bool(getattr(self, 'cb_edition_bpp_auto_cover', None) and self.cb_edition_bpp_auto_cover.isChecked()),
                 'bypass_downscale': self.native_4k_cb.isChecked()
             }
             
@@ -13783,6 +13828,10 @@ function draw() {
                 'ballistic_laser_shrapnel': getattr(self, 'fx_cb_ballistic_laser_shrapnel', None) and self.fx_cb_ballistic_laser_shrapnel.isChecked(),
                 'marangoni_tears_flow': getattr(self, 'fx_cb_marangoni_tears_flow', None) and self.fx_cb_marangoni_tears_flow.isChecked(),
                 'chladni_sand_aggregation': getattr(self, 'fx_cb_chladni_sand_aggregation', None) and self.fx_cb_chladni_sand_aggregation.isChecked(),
+                'edition_bpp_darkroom': bool(hasattr(self, 'fx_preset_combo') and self.fx_preset_combo.currentIndex() == 6),
+                'edition_bpp_hud': bool(getattr(self, 'cb_edition_bpp_hud', None) and self.cb_edition_bpp_hud.isChecked()),
+                'edition_bpp_hud_mode': 'cockpit_split' if (getattr(self, 'combo_edition_bpp_hud_mode', None) and self.combo_edition_bpp_hud_mode.currentIndex() == 1) else 'fullbleed_timeline',
+                'edition_bpp_auto_cover': bool(getattr(self, 'cb_edition_bpp_auto_cover', None) and self.cb_edition_bpp_auto_cover.isChecked()),
                 'bypass_downscale': self.native_4k_cb.isChecked()
             }
         
@@ -14459,6 +14508,10 @@ function draw() {
                 'ballistic_laser_shrapnel': True,
                 'marangoni_tears_flow': True,
                 'chladni_sand_aggregation': True,
+                'edition_bpp_darkroom': bool(hasattr(self, 'fx_preset_combo') and self.fx_preset_combo.currentIndex() == 6),
+                'edition_bpp_hud': bool(getattr(self, 'cb_edition_bpp_hud', None) and self.cb_edition_bpp_hud.isChecked()),
+                'edition_bpp_hud_mode': 'cockpit_split' if (getattr(self, 'combo_edition_bpp_hud_mode', None) and self.combo_edition_bpp_hud_mode.currentIndex() == 1) else 'fullbleed_timeline',
+                'edition_bpp_auto_cover': bool(getattr(self, 'cb_edition_bpp_auto_cover', None) and self.cb_edition_bpp_auto_cover.isChecked()),
                 'bypass_downscale': getattr(self, 'native_4k_cb', None).isChecked() if getattr(self, 'native_4k_cb', None) is not None else False
             }
         # Step 1: Analyze audio
@@ -14876,8 +14929,26 @@ function draw() {
 
         # === Post-processing pipeline using new shared PostProcessor ===
         from post_processor import PostProcessor, apply_advanced_transition
-        _post_processor = PostProcessor(seed_string=audio_path, genre=resolved_genre, used_themes=used_themes)
+        is_edition_bpp_mode = bool(fx_flags.get('edition_bpp_darkroom', False))
+        _post_processor = PostProcessor(
+            seed_string=audio_path,
+            genre=resolved_genre,
+            used_themes=used_themes,
+            edition_bpp_mode=is_edition_bpp_mode,
+        )
         self._last_post_processor = _post_processor  # 暴露給批次迴圈以追蹤已使用主題
+        _edition_bpp_hud = None
+        _edition_bpp_track_title = os.path.splitext(os.path.basename(audio_path))[0] if audio_path else "UNTITLED SESSION"
+        if fx_flags.get('edition_bpp_hud', False):
+            try:
+                from swiss_edition_bpp_hud import SwissEditionBPPHUD, lint_box_layout
+                _hud_mode = fx_flags.get('edition_bpp_hud_mode', 'fullbleed_timeline')
+                _edition_bpp_hud = SwissEditionBPPHUD(layout_mode=_hud_mode, accent_hex="#FF3B00")
+                _hud_lint = lint_box_layout(_edition_bpp_hud.get_layout_boxes(render_w, render_h))
+                self.log_to_console(f"🖤 [Edition B++ HUD] 已啟用 ({_hud_mode}) | 8px Linter: {'PASS' if _hud_lint['passed'] else _hud_lint}")
+            except Exception as _hud_init_err:
+                logger.warning(f"初始化 Edition B++ HUD 失敗: {_hud_init_err}")
+                _edition_bpp_hud = None
         is_hard_techno_track = any(ht in str(resolved_genre).lower() or ht in str(audio_path).lower() for ht in ("hard techno", "hard_techno", "schranz", "industrial techno"))
 
         # 動態計算記憶體安全門檻（根據本機實際實體記憶體配置，例如 32GB 設備設定 22GB 門檻，避免 16GB 過早關閉特效）
@@ -16023,6 +16094,8 @@ function draw() {
                     audio_feats['ambient_color_policy'] = sec_data.get('ambient_color_policy')
             if is_ambient_mode:
                 audio_feats['force_ambient_color'] = True
+            if is_edition_bpp_mode:
+                audio_feats['edition_bpp_mode'] = True
             exp_u = audio_feats.get('expressive_uniforms') or {}
             u_ten = float(exp_u.get('u_tension', 0.5))
             u_cha = float(exp_u.get('u_chaos', 0.2))
@@ -16034,7 +16107,10 @@ function draw() {
             ht_flag_str = "true" if is_hard_techno_track else "false"
             amb_flag_str = "true" if is_ambient_mode else "false"
             amb_override_js = ""
-            if is_ambient_mode:
+            if is_edition_bpp_mode:
+                amb_override_js = "if(window.setAmbientColorOverride)window.setAmbientColorOverride({enabled:true,mode:'darkroom_bpp'});"
+                speed_mult_val = 1.0 if not is_hard_techno_track else 1.6
+            elif is_ambient_mode:
                 shot_pal = (sec_data.get('ambient_palette') if sec_data else None) or AMBIENT_DIRECTOR_PALETTES["nordic_glacier_mist"]
                 shot_pol = (sec_data.get('ambient_color_policy') if sec_data else None) or {}
                 max_sat_v = float(shot_pol.get("max_saturation", 0.28))
@@ -16523,6 +16599,26 @@ function draw() {
                 except Exception as e_post_guard:
                     logger.warning(f"Post-QC black guard error at frame {i}: {e_post_guard}")
 
+            # 🖤 Edition B++ Layer 2: 非破壞性 8px 網格 HUD 疊層合成
+            if _edition_bpp_hud is not None:
+                try:
+                    img_to_stream = _edition_bpp_hud.compose(
+                        img_to_stream,
+                        t=t,
+                        duration=duration,
+                        track_title=_edition_bpp_track_title,
+                        subtitle=f"{resolved_genre.replace('_', ' ').title()} · 4K Audio-Reactive",
+                        bpm=bpm,
+                        genre=resolved_genre,
+                        module_name=active_vis.get('name', '') if isinstance(active_vis, dict) else '',
+                        section_name=sec_name,
+                        beat_energy=beat_energy,
+                        is_beat=is_beat,
+                    )
+                except Exception as _hud_comp_err:
+                    if i % 60 == 0:
+                        logger.warning(f"Edition B++ HUD compose error at frame {i}: {_hud_comp_err}")
+
             # ⚡ Hard Techno 專屬高潮重砲頻閃 (Climax Kick Strobe) 與差異化微震顫 (僅於 Drop/Chorus 或極高能量重拍觸發，並依曲目基因分化 3 種頻閃風格)
             if is_hard_techno_track and is_beat:
                 from PIL import ImageChops
@@ -16778,6 +16874,32 @@ function draw() {
                 
                 self.create_credits_file(output_file, visuals_data)
                 self.create_social_templates(output_file, audio_path, resolved_genre, bpm, duration, visuals_data)
+
+                # 🖤 Edition B++ Layer 3: 自動輸出 1280x720 瑞士暗房封面 (0% AI 生圖)
+                if fx_flags.get('edition_bpp_auto_cover', False) or is_edition_bpp_mode:
+                    try:
+                        from edition_bpp_cover_bridge import render_edition_bpp_cover
+                        cover_out = os.path.splitext(output_file)[0] + "_cover_bpp.jpg"
+                        cov_res = render_edition_bpp_cover(
+                            source_path=output_file,
+                            out_path=cover_out,
+                            track_title=_edition_bpp_track_title,
+                            subtitle=f"{resolved_genre.replace('_', ' ').title()} · 4K Audio-Reactive",
+                            duration_sec=duration,
+                            bpm=bpm,
+                            genre=resolved_genre,
+                            accent="#FF3B00",
+                        )
+                        if cov_res.get("ok"):
+                            qa = cov_res.get("qa", {})
+                            self.log_to_console(
+                                f"🖤 [Edition B++ 封面] 已自動輸出: {os.path.basename(cover_out)} "
+                                f"(obsidian={qa.get('obsidian_void_pct')}%, accent={qa.get('accent_area_pct')}%)"
+                            )
+                        else:
+                            logger.warning(f"Edition B++ 自動封面失敗: {cov_res.get('error') or cov_res.get('stderr')}")
+                    except Exception as _cov_err:
+                        logger.warning(f"Edition B++ 自動封面異常: {_cov_err}")
 
                 # 🔗 自動連動 Shorts 豎屏切片與 YouTube / 社群發布佇列
                 out_dir = os.path.dirname(output_file)

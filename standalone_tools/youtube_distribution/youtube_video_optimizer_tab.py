@@ -809,7 +809,8 @@ class YouTubeVideoOptimizerTab(QWidget):
         self.combo_3dir_style.addItems([
             "Direction A // Swiss International Grid (瑞士12欄非對稱網格)",
             "Direction B // Tarkovsky Cinematic Auteur (塔可夫斯基劇照留白)",
-            "Direction C // Industrial Terminal Brutalist (工業粗野主義遙測)"
+            "Direction C // Industrial Terminal Brutalist (工業粗野主義遙測)",
+            "Direction D // Edition B++ Swiss Darkroom (瑞士暗房 8px 網格)"
         ])
         self.combo_3dir_style.setStyleSheet("background: #1f2937; color: #f9fafb; padding: 4px; font-weight: bold;")
         m4_h.addWidget(self.combo_3dir_style)
@@ -1346,7 +1347,7 @@ class YouTubeVideoOptimizerTab(QWidget):
             return
 
         sel_idx = self.combo_3dir_style.currentIndex()
-        dir_keys = ["swiss_grid", "tarkovsky_auteur", "industrial_brutalist"]
+        dir_keys = ["swiss_grid", "tarkovsky_auteur", "industrial_brutalist", "edition_bpp_darkroom"]
         chosen_dir_id = dir_keys[sel_idx] if 0 <= sel_idx < len(dir_keys) else "swiss_grid"
 
         out_root = os.path.join(os.getcwd(), "render_output", "three_direction_covers")

@@ -93,6 +93,7 @@
                 uniform float u_godrays;
                 uniform float u_chroma;
                 uniform float u_glitch;
+                uniform float u_darkroom;
                 uniform vec2 u_resolution;
 
                 float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
@@ -131,6 +132,17 @@
 
                     // Vignette
                     col *= smoothstep(0.9, 0.25, length(uv - 0.5) * 0.85);
+
+                    // Edition B++ Swiss Darkroom Grade (Leica low-sat + Obsidian Void #050507 + phosphor ceiling)
+                    if (u_darkroom > 0.05) {
+                        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+                        vec3 desat = mix(vec3(luma), col, 0.32);
+                        desat = clamp(0.46 + (desat - 0.46) * 1.16, 0.0, 1.0);
+                        vec3 floorCol = vec3(5.0 / 255.0, 5.0 / 255.0, 7.0 / 255.0);
+                        vec3 ceilCol = vec3(228.0 / 255.0, 230.0 / 255.0, 232.0 / 255.0);
+                        desat = clamp(desat, floorCol, ceilCol);
+                        col = mix(col, desat, clamp(u_darkroom, 0.0, 1.0));
+                    }
 
                     gl_FragColor = vec4(col, 1.0);
                 }
@@ -212,11 +224,13 @@
         let godrayVal = 0.0;
         let chromaVal = 0.0;
         let glitchVal = 0.0;
+        let darkroomVal = 0.0;
         for (let s of activeShaderList) {
             const intensity = (typeof s.intensity !== 'undefined') ? s.intensity : 0.6;
             if (s.id === 'volumetric_godrays') godrayVal = intensity;
             if (s.id === 'chromatic_aberration' || s.id === 'analog_saturation_grain') chromaVal = intensity;
             if (s.id === 'matrix_glitch_mosaic') glitchVal = intensity;
+            if (s.id === 'edition_bpp_darkroom') darkroomVal = intensity;
         }
 
         const uScene = gl.getUniformLocation(glQuadProgram, 'u_sceneTexture');
@@ -226,6 +240,7 @@
         const uGodrays = gl.getUniformLocation(glQuadProgram, 'u_godrays');
         const uChroma = gl.getUniformLocation(glQuadProgram, 'u_chroma');
         const uGlitch = gl.getUniformLocation(glQuadProgram, 'u_glitch');
+        const uDarkroom = gl.getUniformLocation(glQuadProgram, 'u_darkroom');
         const uRes = gl.getUniformLocation(glQuadProgram, 'u_resolution');
 
         gl.uniform1i(uScene, 0);
@@ -235,6 +250,7 @@
         gl.uniform1f(uGodrays, godrayVal);
         gl.uniform1f(uChroma, chromaVal);
         gl.uniform1f(uGlitch, glitchVal);
+        if (uDarkroom) gl.uniform1f(uDarkroom, darkroomVal);
         gl.uniform2f(uRes, gl.drawingBufferWidth, gl.drawingBufferHeight);
 
         const posLoc = gl.getAttribLocation(glQuadProgram, 'position');

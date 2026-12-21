@@ -60,6 +60,16 @@ class ThreeDirectionCoverGenerator:
             "accent_hex": "#FF4F00",
             "muted_hex": "#6E7681",
             "desc": "全等寬遙測字體、硬邊撞色色塊、1px 裸露工程網格與聲學頻譜指紋"
+        },
+        "edition_bpp_darkroom": {
+            "id": "edition_bpp_darkroom",
+            "title": "Direction D // Edition B++ Swiss Darkroom",
+            "anchor": "Uncler M Edition B++ (8px Grid × Obsidian Void #050507 × #FF3B00)",
+            "bg_hex": "#050507",
+            "fg_hex": "#EBEEF0",
+            "accent_hex": "#FF3B00",
+            "muted_hex": "#8B949E",
+            "desc": "0% AI 生圖、Leica 暗房降飽和、8px 網格鎖定、直立 Helvetica Neue 與像素 QA 認證"
         }
     }
 
@@ -230,6 +240,46 @@ class ThreeDirectionCoverGenerator:
         font_mono = cls._load_font(22 if aspect == "16:9" else 20, mono=True)
         font_micro = cls._load_font(18 if aspect == "16:9" else 16, mono=True)
 
+        if direction_id == "edition_bpp_darkroom":
+            # 直接複用全域 Edition B++ 封面 CLI（無底圖時先產出暗房程序化底板）
+            try:
+                import tempfile
+                from edition_bpp_cover_bridge import render_edition_bpp_cover
+
+                with tempfile.TemporaryDirectory() as _td:
+                    src_plate = bg_image_path if (bg_image_path and os.path.exists(bg_image_path)) else None
+                    if src_plate is None:
+                        tmp_bg = cls._prepare_background_frame(None, 1280, 720, tint_rgb=(14, 15, 19), darken=0.10)
+                        src_plate = os.path.join(_td, "darkroom_plate.png")
+                        tmp_bg.save(src_plate)
+                    tmp_jpg = os.path.join(_td, "edition_bpp_cover.jpg")
+                    res = render_edition_bpp_cover(
+                        source_path=src_plate,
+                        out_path=tmp_jpg,
+                        track_title=track_title,
+                        subtitle=subtitle,
+                        bpm=bpm,
+                        genre=genre,
+                        accent="#FF3B00",
+                    )
+                    if res.get("ok") and os.path.exists(tmp_jpg):
+                        bpp_im = Image.open(tmp_jpg).convert("RGB")
+                        if aspect == "9:16":
+                            # 9:16 豎屏：置中嵌於 Obsidian Void 暗房海報框
+                            poster = Image.new("RGB", (width, height), (5, 5, 7))
+                            scaled_h = int(round(width * bpp_im.height / max(1, bpp_im.width)))
+                            bpp_resized = bpp_im.resize((width, scaled_h), Image.Resampling.LANCZOS)
+                            poster.paste(bpp_resized, (0, (height - scaled_h) // 2))
+                            bpp_im = poster
+                        elif bpp_im.size != (width, height):
+                            bpp_im = bpp_im.resize((width, height), Image.Resampling.LANCZOS)
+                        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+                        bpp_im.save(out_path, quality=95)
+                        return out_path
+            except Exception:
+                # 若全域 CLI 不可用，自動降級至 swiss_grid
+                direction_id = "swiss_grid"
+
         if direction_id == "swiss_grid":
             img = cls._prepare_background_frame(bg_image_path, width, height, tint_rgb=(12, 12, 15), darken=0.18)
             draw = ImageDraw.Draw(img)
@@ -388,7 +438,7 @@ class ThreeDirectionCoverGenerator:
         safe_slug = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in track_title)[:32] or "track"
 
         generated_files = {}
-        for d_id in ("swiss_grid", "tarkovsky_auteur", "industrial_brutalist"):
+        for d_id in ("swiss_grid", "tarkovsky_auteur", "industrial_brutalist", "edition_bpp_darkroom"):
             png_path = os.path.join(output_dir, f"{safe_slug}_{d_id}.png")
             cls.render_direction_png(
                 direction_id=d_id,

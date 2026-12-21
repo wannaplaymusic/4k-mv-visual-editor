@@ -26,8 +26,13 @@
     palette: null,              // 導演系統指派的當前調色盤 (Hex 色系陣列)
     paletteRgb: null,           // 解析後的 RGB 陣列
     targetHue: null,            // 導演指定的主色相 (0 ~ 360)
-    mode: 'clamp_and_blend',    // 'clamp_only' | 'clamp_and_blend' | 'snap_to_palette' | 'monochrome'
-    blendRatio: 0.45            // 模組原色與導演調色盤的混合權重
+    mode: 'clamp_and_blend',    // 'clamp_only' | 'clamp_and_blend' | 'snap_to_palette' | 'monochrome' | 'darkroom_bpp'
+    blendRatio: 0.45,           // 模組原色與導演調色盤的混合權重
+    darkroomSat: 0.30,          // Edition B++ 暗房彩度保留倍率 (0.0 ~ 1.0)
+    darkroomChromaLimit: 0.036, // Edition B++ OKLCH 色度硬上限
+    lumaContrast: 1.16,         // Edition B++ 暗房反差斜率
+    obsidianFloor: [5, 5, 7],   // #050507 Obsidian Void 底色
+    phosphorCeiling: [228, 230, 232] // 防溢光冷磷光高光上限
   };
 
   window.__AMBIENT_COLOR_GUARD = config;
@@ -214,11 +219,57 @@
   config.rgbToOklch = rgbToOklch;
   config.oklchToRgb = oklchToRgb;
 
-  // 2. 核心重塑函數：真 OKLCH 感知等距色度夾持與明度分層景深重映射 (v3.0 True OKLCH)
+  // 2. 核心重塑函數：真 OKLCH 感知等距色度夾持與明度分層景深重映射 (v3.0 True OKLCH + Edition B++ Darkroom)
   function transformColorForAmbient(r, g, b, a, isBackground) {
     if (!config.enabled) return { r, g, b, a };
 
     const lch = rgbToOklch(r, g, b);
+
+    // Edition B++ 瑞士暗房模式：Obsidian Void #050507 底色 + Leica 低飽和微對比 + 防溢光冷磷光上限
+    if (config.mode === 'darkroom_bpp') {
+      const floor = Array.isArray(config.obsidianFloor) && config.obsidianFloor.length === 3 ? config.obsidianFloor : [5, 5, 7];
+      const ceil = Array.isArray(config.phosphorCeiling) && config.phosphorCeiling.length === 3 ? config.phosphorCeiling : [228, 230, 232];
+      const clampDarkroom = (rgb) => ({
+        r: Math.max(floor[0], Math.min(ceil[0], rgb.r)),
+        g: Math.max(floor[1], Math.min(ceil[1], rgb.g)),
+        b: Math.max(floor[2], Math.min(ceil[2], rgb.b)),
+        a
+      });
+
+      if (isBackground) {
+        if (lch.L <= 0.28) {
+          return { r: floor[0], g: floor[1], b: floor[2], a };
+        }
+        const bgL = Math.max(0.05, Math.min(0.24, 0.05 + (lch.L - 0.28) * 0.22));
+        const bgC = Math.min(lch.C * 0.16, 0.014);
+        return clampDarkroom(oklchToRgb(bgL, bgC, lch.h));
+      }
+
+      const contrast = typeof config.lumaContrast === 'number' ? config.lumaContrast : 1.16;
+      const satScale = typeof config.darkroomSat === 'number' ? config.darkroomSat : 0.30;
+      const cCap = typeof config.darkroomChromaLimit === 'number' ? config.darkroomChromaLimit : 0.036;
+      const targetL = Math.max(0.04, Math.min(0.91, 0.46 + (lch.L - 0.46) * contrast));
+      const targetC = Math.min(lch.C * satScale, cCap);
+      return clampDarkroom(oklchToRgb(targetL, targetC, lch.h));
+    }
+
+    // 純單色暗房模式 (Leica Monochrom)
+    if (config.mode === 'monochrome') {
+      const floor = Array.isArray(config.obsidianFloor) && config.obsidianFloor.length === 3 ? config.obsidianFloor : [5, 5, 7];
+      const ceil = Array.isArray(config.phosphorCeiling) && config.phosphorCeiling.length === 3 ? config.phosphorCeiling : [228, 230, 232];
+      if (isBackground && lch.L <= 0.25) {
+        return { r: floor[0], g: floor[1], b: floor[2], a };
+      }
+      const monoL = Math.max(config.minLightness, Math.min(config.maxLightness, lch.L));
+      const monoRgb = oklchToRgb(monoL, 0.0, 0.0);
+      return {
+        r: Math.max(floor[0], Math.min(ceil[0], monoRgb.r)),
+        g: Math.max(floor[1], Math.min(ceil[1], monoRgb.g)),
+        b: Math.max(floor[2], Math.min(ceil[2], monoRgb.b)),
+        a
+      };
+    }
+
     const maxChroma = isBackground ? Math.min(config.chromaLimit * 0.68, 0.055) : config.chromaLimit;
     let targetC = Math.min(lch.C, maxChroma);
     let targetL = Math.max(config.minLightness, Math.min(config.maxLightness, lch.L));
@@ -270,6 +321,8 @@
     const clampedRgb = oklchToRgb(targetL, targetC, targetH);
     return { r: clampedRgb.r, g: clampedRgb.g, b: clampedRgb.b, a };
   }
+
+  config.transformColorForAmbient = transformColorForAmbient;
 
   // 3. Monkey-Patching p5.js 色彩 API（支援 RGB 與 HSB / HSL 模式無損攔截）
   function patchP5ColorAPI() {
@@ -395,9 +448,16 @@
     if (typeof opts.enabled === 'boolean') config.enabled = opts.enabled;
     if (typeof opts.maxSaturation === 'number') config.maxSaturation = opts.maxSaturation;
     if (typeof opts.chromaLimit === 'number') config.chromaLimit = opts.chromaLimit;
+    if (typeof opts.maxLightness === 'number') config.maxLightness = opts.maxLightness;
+    if (typeof opts.minLightness === 'number') config.minLightness = opts.minLightness;
     if (typeof opts.mode === 'string') config.mode = opts.mode;
     if (typeof opts.targetHue === 'number') config.targetHue = opts.targetHue;
     if (typeof opts.blendRatio === 'number') config.blendRatio = opts.blendRatio;
+    if (typeof opts.darkroomSat === 'number') config.darkroomSat = opts.darkroomSat;
+    if (typeof opts.darkroomChromaLimit === 'number') config.darkroomChromaLimit = opts.darkroomChromaLimit;
+    if (typeof opts.lumaContrast === 'number') config.lumaContrast = opts.lumaContrast;
+    if (Array.isArray(opts.obsidianFloor) && opts.obsidianFloor.length === 3) config.obsidianFloor = opts.obsidianFloor;
+    if (Array.isArray(opts.phosphorCeiling) && opts.phosphorCeiling.length === 3) config.phosphorCeiling = opts.phosphorCeiling;
 
     if (Array.isArray(opts.palette)) {
       config.palette = opts.palette;

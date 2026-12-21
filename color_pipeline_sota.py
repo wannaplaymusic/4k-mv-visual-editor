@@ -310,3 +310,109 @@ def apply_hdr_to_srgb8_pipeline(
         d = ditherer if ditherer is not None else _DEFAULT_STBN
         return d.quantize_srgb_to_uint8(srgb_f, frame_idx=frame_idx, dither_strength=dither_strength)
     return np.round(np.clip(srgb_f, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+# ==============================================================================
+# 5. Edition B++ Swiss Darkroom Grade (Obsidian Void + Leica Low-Sat + STBN)
+# ==============================================================================
+
+EDITION_BPP_OBSIDIAN_RGB = (5, 5, 7)          # #050507 Obsidian Void
+EDITION_BPP_PHOSPHOR_CEIL = (228, 230, 232)   # Anti-halation cold phosphor ceiling
+
+
+def apply_edition_bpp_darkroom_grade(
+    img_rgb: np.ndarray,
+    frame_idx: int = 0,
+    saturation: float = 0.32,
+    contrast: float = 1.16,
+    chroma_limit: float = 0.042,
+    shadow_crush: float = 0.08,
+    tonemap: Literal["agx", "agx_punchy", "khronos_pbr_neutral", "aces_hill", "aces_narkowicz", "none"] = "none",
+    enable_stbn: bool = True,
+    dither_strength: float = 0.65,
+    ditherer: Optional[SpatiotemporalBlueNoiseDitherer] = None,
+    is_linear: bool = False,
+) -> np.ndarray:
+    """
+    非破壞性 Edition B++ 瑞士暗房調色管線 (Zero-Mutation Darkroom Grade):
+    1. sRGB -> Linear RGB (或直接接收 Linear HDR) -> 可選色調映射
+    2. Björn Ottosson Oklab 向量化降飽和 (saturation=0.32) 與雙曲正切色度硬頂 (chroma_limit=0.042)
+    3. Leica 暗房微反差曲線：暗部平滑壓實至 Obsidian Void #050507，高光於 L>0.84 軟膝壓縮防純白溢光
+    4. 輸出前套用 STBN 時空藍雜訊抖動 (消除 #050507 ~ #1E1E22 暗階色帶斷層)
+    5. 最終通道硬夾持於 [Obsidian (5,5,7), Phosphor Ceil (228,230,232)]，100% 禁用純黑與純白
+    """
+    arr = np.asarray(img_rgb)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return arr
+
+    has_alpha = arr.shape[2] == 4
+    alpha_ch = arr[:, :, 3:4] if has_alpha else None
+    rgb_in = arr[:, :, :3]
+
+    if is_linear:
+        lin = np.maximum(rgb_in.astype(np.float32), 0.0)
+    else:
+        if rgb_in.dtype == np.uint8:
+            srgb_f = rgb_in.astype(np.float32) / 255.0
+        else:
+            srgb_f = np.clip(rgb_in.astype(np.float32), 0.0, 1.0)
+        lin = srgb_to_linear(srgb_f)
+
+    if tonemap == "agx":
+        lin = tonemap_agx(lin, look="default")
+    elif tonemap == "agx_punchy":
+        lin = tonemap_agx(lin, look="punchy")
+    elif tonemap == "khronos_pbr_neutral":
+        lin = tonemap_khronos_pbr_neutral(lin)
+    elif tonemap == "aces_hill":
+        lin = tonemap_aces_hill(lin)
+    elif tonemap == "aces_narkowicz":
+        lin = tonemap_aces_narkowicz(lin)
+    else:
+        lin = np.clip(lin, 0.0, 1.0)
+
+    # Oklab 感知等距暗房重塑
+    lab = linear_srgb_to_oklab(lin)
+    L = lab[:, :, 0]
+    a = lab[:, :, 1] * float(saturation)
+    b = lab[:, :, 2] * float(saturation)
+
+    # 色度軟膝壓制，杜絕高飽和螢光色溢入暗房
+    c_lim = max(0.01, float(chroma_limit))
+    C = np.sqrt(a * a + b * b)
+    c_scale = np.where(C > c_lim, (c_lim * np.tanh(C / c_lim)) / np.maximum(C, 1e-6), 1.0)
+    a = a * c_scale
+    b = b * c_scale
+
+    # Leica 暗房明度曲線：暗場壓實 + 中階微反差 + 高光軟膝防爆白
+    sc = max(0.0, min(0.35, float(shadow_crush)))
+    if sc > 1e-4:
+        L = np.where(L < sc, L * (L / sc) * 0.45, (L - sc * 0.55) / (1.0 - sc * 0.55))
+    L = 0.46 + (L - 0.46) * float(contrast)
+    L = np.clip(L, 0.0, 1.0)
+    knee = 0.84
+    L = np.where(L > knee, knee + (0.91 - knee) * np.tanh((L - knee) * 4.0), L)
+
+    # 暗房冷磷光極微色溫平衡（維持中性冷調，不偏暖黃）
+    lab_out = np.stack((L, a, b), axis=-1).astype(np.float32)
+    lin_out = np.clip(oklab_to_linear_srgb(lab_out), 0.0, 1.0)
+    srgb_out = linear_to_srgb(lin_out)
+
+    if enable_stbn:
+        d = ditherer if ditherer is not None else _DEFAULT_STBN
+        u8 = d.quantize_srgb_to_uint8(srgb_out, frame_idx=frame_idx, dither_strength=dither_strength)
+    else:
+        u8 = np.round(np.clip(srgb_out, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    # 嚴格強制 Edition B++ 黑/白邊界：禁用 #000000 與 #FFFFFF
+    u8[:, :, 0] = np.clip(u8[:, :, 0], EDITION_BPP_OBSIDIAN_RGB[0], EDITION_BPP_PHOSPHOR_CEIL[0])
+    u8[:, :, 1] = np.clip(u8[:, :, 1], EDITION_BPP_OBSIDIAN_RGB[1], EDITION_BPP_PHOSPHOR_CEIL[1])
+    u8[:, :, 2] = np.clip(u8[:, :, 2], EDITION_BPP_OBSIDIAN_RGB[2], EDITION_BPP_PHOSPHOR_CEIL[2])
+
+    if has_alpha:
+        if alpha_ch.dtype != np.uint8:
+            alpha_u8 = np.round(np.clip(alpha_ch, 0.0, 1.0) * 255.0).astype(np.uint8)
+        else:
+            alpha_u8 = alpha_ch
+        return np.concatenate((u8, alpha_u8), axis=-1)
+    return u8

@@ -1559,6 +1559,8 @@ class PostProcessor:
 
         # 歌曲專屬隨機引擎初始化
         self.seed_string = seed_string
+        self.edition_bpp_mode = bool(kwargs.get('edition_bpp_mode', False))
+        self.edition_bpp_config = dict(kwargs.get('edition_bpp_config') or {})
         if seed_string:
             hash_val = int(hashlib.md5(seed_string.encode('utf-8')).hexdigest(), 16)
             self.rng = random.Random(hash_val)
@@ -3033,7 +3035,12 @@ class PostProcessor:
             dna = FXPolymorphicMutationEngine.generate_invocation_dna('chladni_sand_aggregation', t, beat_energy, audio_feats, self.rng.randint(0, 10000), genre_clean)
             img_np = self.apply_chladni_sand_aggregation_custom(img_np, t, m_chladnisand, smoothed_percussive, harmonic, dna)
 
-        # 9. 色彩增強、調色與銳化 (Ambient 曲風專用感知色度抑制與電影級大氣色彩修整)
+        # 9. 色彩增強、調色與銳化 (Ambient 曲風專用感知色度抑制與電影級大氣色彩修整；Edition B++ 暗房跳過高飽和增豔)
+        is_edition_bpp = (
+            bool(getattr(self, 'edition_bpp_mode', False))
+            or bool(fx_flags.get('edition_bpp_darkroom', False))
+            or (isinstance(audio_feats, dict) and bool(audio_feats.get('edition_bpp_mode', False)))
+        )
         is_ambient_genre = (
             getattr(self, 'is_ambient_genre', False)
             or any(k in genre_clean for k in ('ambient', 'drone', 'meditative', 'dark_ambient', 'downtempo', 'chill', 'atmospheric', 'sleep', 'new_age'))
@@ -3044,7 +3051,10 @@ class PostProcessor:
         ambient_chroma = 0.065
         target_hue = None
 
-        if is_ambient_genre or fx_flags.get('ambient_chroma_limiter', False) or ambient_policy:
+        if is_edition_bpp:
+            # Edition B++ 暗房模式：交由末尾 apply_edition_bpp_darkroom_grade 執行 Oklab 低飽和暗房調色
+            pass
+        elif is_ambient_genre or fx_flags.get('ambient_chroma_limiter', False) or ambient_policy:
             # 專屬 Ambient 模式：徹底拒絕生硬高飽和度放大，啟用 OKLab 感知色度抑制
             if ambient_policy and isinstance(ambient_policy, dict):
                 ambient_chroma = float(ambient_policy.get('chroma_ceiling', ambient_chroma))
@@ -3071,12 +3081,13 @@ class PostProcessor:
             var_idx = self.get_variant_index('ambient_dsp', t, is_beat)
             img_np = self.apply_ambient_dsp_custom(img_np, t, fx_intensity * self.fx_active_states['ambient_dsp'], smoothed_ethereal, smoothed_percussive, var_idx)
 
-        # 11. 實時動態曝光與 Ambient 全局微光大氣補償 (Adaptive Luminescence & Ganzfeld Atmosphere Normalization)
-        # 徹底根除 Ambient / 低喚起度曲風下畫面死黑、嚴重欠曝、看不到內容之根本缺陷
+        # 11. 實時動態曝光與 Ambient 全局微光大氣補償 (Edition B++ 暗房豁免：禁止抬升 Obsidian Void #050507 底色)
         try:
             cur_max = float(np.max(img_np[:, :, :3]))
             cur_mean = float(np.mean(img_np[:, :, :3]))
-            if is_ambient_genre:
+            if is_edition_bpp:
+                pass
+            elif is_ambient_genre:
                 # Ambient 模式下畫面若過暗 (cur_max < 95 或 cur_mean < 16)
                 if cur_max < 95.0 or cur_mean < 16.0:
                     # 1. 溫和動態增益拉伸，限制 boost_gain <= 2.2 防止暗部偏色被暴力放大成螢光高飽和
@@ -3125,10 +3136,11 @@ class PostProcessor:
         if self.photosensitive_safe and self.safety_limiter is not None:
             img_np = self.safety_limiter.process(img_np)
 
-        # SOTA STBN 時空藍雜訊抖動防斷層 (8-bit 輸出前最終防 Banding 保護，附可選 AgX/PBR Neutral 色調映射)
+        # SOTA STBN 時空藍雜訊抖動防斷層 (8-bit 輸出前最終防 Banding 保護，附可選 AgX/PBR Neutral 或 Edition B++ 暗房調色)
         try:
             from color_pipeline_sota import (
                 SpatiotemporalBlueNoiseDitherer,
+                apply_edition_bpp_darkroom_grade,
                 apply_hdr_to_srgb8_pipeline,
                 srgb_to_linear,
             )
@@ -3138,23 +3150,38 @@ class PostProcessor:
             self._stbn_frame_idx += 1
             tm_mode = getattr(self, 'sota_tonemap_mode', 'none')
             if img_np is not None and img_np.ndim == 3 and img_np.shape[2] >= 3:
-                rgb_f = img_np[:, :, :3].astype(np.float32) / 255.0
-                if tm_mode in ('agx', 'agx_punchy', 'khronos_pbr_neutral', 'aces_hill', 'aces_narkowicz'):
-                    rgb8 = apply_hdr_to_srgb8_pipeline(
-                        srgb_to_linear(rgb_f),
+                if is_edition_bpp:
+                    bpp_cfg = getattr(self, 'edition_bpp_config', None) or {}
+                    img_np[:, :, :3] = apply_edition_bpp_darkroom_grade(
+                        img_np[:, :, :3],
                         frame_idx=self._stbn_frame_idx,
-                        tonemap=tm_mode,
+                        saturation=float(bpp_cfg.get('saturation', 0.32)),
+                        contrast=float(bpp_cfg.get('contrast', 1.16)),
+                        chroma_limit=float(bpp_cfg.get('chroma_limit', 0.042)),
+                        shadow_crush=float(bpp_cfg.get('shadow_crush', 0.08)),
+                        tonemap=bpp_cfg.get('tonemap', tm_mode if tm_mode != 'none' else 'none'),
                         enable_stbn=True,
                         dither_strength=0.65,
                         ditherer=self._stbn_ditherer,
                     )
                 else:
-                    rgb8 = self._stbn_ditherer.quantize_srgb_to_uint8(
-                        rgb_f,
-                        frame_idx=self._stbn_frame_idx,
-                        dither_strength=0.65,
-                    )
-                img_np[:, :, :3] = rgb8
+                    rgb_f = img_np[:, :, :3].astype(np.float32) / 255.0
+                    if tm_mode in ('agx', 'agx_punchy', 'khronos_pbr_neutral', 'aces_hill', 'aces_narkowicz'):
+                        rgb8 = apply_hdr_to_srgb8_pipeline(
+                            srgb_to_linear(rgb_f),
+                            frame_idx=self._stbn_frame_idx,
+                            tonemap=tm_mode,
+                            enable_stbn=True,
+                            dither_strength=0.65,
+                            ditherer=self._stbn_ditherer,
+                        )
+                    else:
+                        rgb8 = self._stbn_ditherer.quantize_srgb_to_uint8(
+                            rgb_f,
+                            frame_idx=self._stbn_frame_idx,
+                            dither_strength=0.65,
+                        )
+                    img_np[:, :, :3] = rgb8
         except Exception:
             pass
 

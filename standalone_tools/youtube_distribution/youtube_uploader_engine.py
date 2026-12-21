@@ -1317,17 +1317,23 @@ class YouTubeUploaderEngine:
                         status_cb(f"📋 Adding video {video_id} to playlist {playlist_id}...")
                     self.add_video_to_playlist(video_id, playlist_id)
 
-                # Optional: Auto-Thumbnail (Beat-Synced 4K Golden Frame)
+                # Optional: Auto-Thumbnail (Prefer Edition B++ Cover, fallback to Beat-Synced 4K Golden Frame)
                 thumb_path = None
                 if auto_thumbnail and video_id:
                     try:
-                        if status_cb:
-                            status_cb("🖼️ 正在由 4K 畫面自動抽取最佳視覺高潮影格作為自訂封面...")
-                        thumb_path = self.extract_golden_thumbnail(video_path)
+                        bpp_cover_candidate = str(Path(video_path).with_name(f"{Path(video_path).stem}_cover_bpp.jpg"))
+                        if os.path.exists(bpp_cover_candidate) and os.path.getsize(bpp_cover_candidate) < (2 * 1024 * 1024):
+                            thumb_path = bpp_cover_candidate
+                            if status_cb:
+                                status_cb(f"🖤 偵測到 Edition B++ 瑞士暗房封面，優先套用: {os.path.basename(thumb_path)}")
+                        else:
+                            if status_cb:
+                                status_cb("🖼️ 正在由 4K 畫面自動抽取最佳視覺高潮影格作為自訂封面...")
+                            thumb_path = self.extract_golden_thumbnail(video_path)
                         if thumb_path and os.path.exists(thumb_path):
                             self.set_thumbnail(video_id, thumb_path)
                             if status_cb:
-                                status_cb(f"✅ 4K 高畫質黃金封面已成功設定！({os.path.basename(thumb_path)})")
+                                status_cb(f"✅ 4K 高畫質封面已成功設定！({os.path.basename(thumb_path)})")
                     except Exception as e:
                         if status_cb:
                             status_cb(f"⚠️ 設定封面時略過: {e}")

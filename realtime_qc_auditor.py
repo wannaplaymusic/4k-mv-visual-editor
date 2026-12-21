@@ -58,6 +58,10 @@ class RealtimeRenderQCAuditor:
             is_ambient_mode = bool(
                 audio_feats.get('force_ambient_color') or audio_feats.get('ambient_color_policy')
             ) if isinstance(audio_feats, dict) else False
+            is_edition_bpp_mode = bool(
+                audio_feats.get('edition_bpp_mode')
+            ) if isinstance(audio_feats, dict) else False
+            is_darkroom_exempt = is_ambient_mode or is_edition_bpp_mode
 
             # 檢測高亮度純色死鎖 (例如全白/全灰/純色 Shader 崩潰: rgb_mean >= 2.2 且 rgb_std < 0.8)
             is_solid_deadlock = (sec_name.lower() != 'outro' and rgb_mean >= 2.2 and rgb_std < 0.8)
@@ -66,8 +70,8 @@ class RealtimeRenderQCAuditor:
             is_high_contrast_wireframe = (
                 not is_solid_deadlock and rgb_max >= 145.0 and active_pixel_ratio >= 0.012 and rgb_mean >= 1.2
             )
-            if is_ambient_mode:
-                # Ambient 豁免協議：Step 11 已注入 12~18 的 Ganzfeld 極光底光，僅當真正全黑 (rgb_max < 10.0) 才判定欠曝
+            if is_darkroom_exempt:
+                # Ambient / Edition B++ 瑞士暗房豁免協議：保留 Obsidian Void #050507 留白，僅真正全黑死機 (rgb_max < 10.0) 才判定欠曝
                 is_underexposed = (
                     sec_name.lower() != 'outro'
                     and rgb_max < 10.0
@@ -98,9 +102,9 @@ class RealtimeRenderQCAuditor:
                         f"(RGB Max: {rgb_max:.1f}, Mean: {rgb_mean:.1f}, ActiveRatio: {active_pixel_ratio:.3f}, "
                         f"SynthMelody: {is_synth_melody}, 連續次數: {self.consecutive_black_frames})"
                     )
-                if is_ambient_mode:
-                    # Ambient 模式下嚴禁施加 1.45x 對比度拉升（避免破壞莫蘭迪柔和階調），僅溫和提亮
-                    if not is_solid_deadlock:
+                if is_darkroom_exempt:
+                    # Ambient / Edition B++ 暗房模式下嚴禁施加 1.45x 對比度拉升，僅在非純色死鎖時溫和提亮或連續死鎖熱置換
+                    if not is_solid_deadlock and not is_edition_bpp_mode:
                         boost_fx['exposure_boost'] = 1.15
                     if self.consecutive_black_frames >= 8 or (is_solid_deadlock and self.consecutive_black_frames >= 3):
                         boost_fx['trigger_hotswap_fallback'] = True
@@ -124,9 +128,9 @@ class RealtimeRenderQCAuditor:
             else:
                 self.consecutive_black_frames = 0
 
-            # --- 診斷 B: 高潮段落 (Drop / Chorus / Build-up) 熱烈度驗證 (Ambient 模式完全豁免) ---
+            # --- 診斷 B: 高潮段落 (Drop / Chorus / Build-up) 熱烈度驗證 (Ambient / Edition B++ 模式完全豁免) ---
             is_climax_section = any(s in sec_name.lower() for s in ('drop', 'chorus', 'build'))
-            if (not is_ambient_mode) and is_climax_section and music_energy > 0.55:
+            if (not is_darkroom_exempt) and is_climax_section and music_energy > 0.55:
                 # 計算色彩標準差 (Color Contrast & Saturation Variance)
                 color_std = rgb_std
                 if color_std < 18.0 and not is_high_contrast_wireframe:  # 畫面過於平淡冷靜、缺少對比
